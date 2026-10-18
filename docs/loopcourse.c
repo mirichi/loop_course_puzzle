@@ -177,6 +177,7 @@ static int global_gf2_words;
 static int gf2_update_queue[MAX_EDGES];
 static int gf2_queue_head = 0;
 static int gf2_queue_tail = 0;
+static bool gf2_initialized = false;
 
 static uint64_t check_gf2_matrix_backup[MAX_GF2_EQS][MAX_GF2_WORDS];
 static uint8_t check_gf2_constants_backup[MAX_GF2_EQS];
@@ -630,8 +631,6 @@ static inline bool setEdgeState_real(int edgeIdx, int8_t state, int line_no) {
         deduction_rule_names[deduction_history_count] = current_rule_name;
         deduction_history[deduction_history_count++] = edgeIdx;
     }
-
-    gf2_update_queue[gf2_queue_tail++] = edgeIdx;
     
     if (isDoingLookahead && lookaheadMaxLimit > 0) {
         lookaheadConfirmedCount++;
@@ -687,7 +686,9 @@ static inline bool setEdgeState_real(int edgeIdx, int8_t state, int line_no) {
         pushDot(r + 1, c);
     }
     
-    gf2_update_queue[gf2_queue_tail++] = edgeIdx;
+    if (gf2_initialized && gf2_queue_tail < MAX_EDGES) {
+        gf2_update_queue[gf2_queue_tail++] = edgeIdx;
+    }
     
     return true;
 }
@@ -1011,11 +1012,57 @@ int applyLightweightLookahead_Endpoint() {
     return changed ? 1 : 0;
 }
 
+static inline bool isEdgeSimActive(int edgeIdx) {
+    if (edgeIdx < numH) {
+        int r = edgeIdx / cols;
+        int c = edgeIdx % cols;
+        if (r > 0 && clues[(r - 1) * cols + c] != -1) return true;
+        if (r < rows && clues[r * cols + c] != -1) return true;
+    } else {
+        int vIdx = edgeIdx - numH;
+        int r = vIdx / (cols + 1);
+        int c = vIdx % (cols + 1);
+        if (c > 0 && clues[r * cols + (c - 1)] != -1) return true;
+        if (c < cols && clues[r * cols + c] != -1) return true;
+    }
+    int dotA, dotB;
+    if (edgeIdx < numH) {
+        int r = edgeIdx / cols;
+        int c = edgeIdx % cols;
+        dotA = r * (cols + 1) + c;
+        dotB = dotA + 1;
+    } else {
+        int vIdx = edgeIdx - numH;
+        int r = vIdx / (cols + 1);
+        int c = vIdx % (cols + 1);
+        dotA = r * (cols + 1) + c;
+        dotB = dotA + (cols + 1);
+    }
+    int dEdges[4];
+    for (int d = 0; d < 2; d++) {
+        int dot = (d == 0) ? dotA : dotB;
+        int dr = dot / (cols + 1);
+        int dc = dot % (cols + 1);
+        getDotEdges(dr, dc, dEdges);
+        int undecided = 0;
+        for (int j = 0; j < 4; j++) {
+            int de = dEdges[j];
+            if (de >= 0 && de < numEdges) {
+                if (edgeStates[de] == 1) return true;
+                if (edgeStates[de] == 0) undecided++;
+            }
+        }
+        if (undecided <= 2) return true;
+    }
+    return false;
+}
+
 // Mode 3: Full sim-lookahead on all undecided edges (Difficulty 9 = DIFF_GLOBAL_4)
 int applyLightweightLookahead_Full() {
     bool changed = false;
     for (int i = 0; i < numEdges; i++) {
         if (edgeStates[i] != 0) continue;
+        if (!isEdgeSimActive(i)) continue;
         
         if (!deductLightweight(i, 1, false)) {
             RECORD_AC3_TIME(155); // Full Sim-Lookahead
@@ -1324,7 +1371,7 @@ static void initGlobalGF2() {
     memset(global_gf2_constants, 0, sizeof(global_gf2_constants));
     memset(global_gf2_pivot, -1, sizeof(global_gf2_pivot));
     
-    // 1. Clue parity equations
+    // 1. Clue parity equations (substitute already decided edges directly)
     for (int r = 0; r < rows; r++) {
         for (int c = 0; c < cols; c++) {
             int clue = clues[r * cols + c];
@@ -1332,32 +1379,54 @@ static void initGlobalGF2() {
             
             int edges[4];
             getCellEdges(r, c, edges);
-            int eq_idx = global_gf2_num_eqs++;
+            int eq_idx = global_gf2_num_eqs;
+            uint8_t rhs = clue % 2;
+            bool has_undecided = false;
             for (int i = 0; i < 4; i++) {
                 int e = edges[i];
-                global_gf2_matrix[eq_idx][e / 64] |= (1ULL << (e % 64));
+                if (edgeStates[e] == 0) {
+                    global_gf2_matrix[eq_idx][e / 64] |= (1ULL << (e % 64));
+                    has_undecided = true;
+                } else if (edgeStates[e] == 1) {
+                    rhs ^= 1;
+                }
             }
-            global_gf2_constants[eq_idx] = clue % 2;
+            if (has_undecided || rhs != 0) {
+                global_gf2_constants[eq_idx] = rhs;
+                global_gf2_num_eqs++;
+            }
         }
     }
     
-    // 2. Dot parity equations
+    // 2. Dot parity equations (substitute already decided edges directly)
     for (int r = 0; r <= rows; r++) {
         for (int c = 0; c <= cols; c++) {
             int edges[4];
             int count = getDotEdges(r, c, edges);
-            int eq_idx = global_gf2_num_eqs++;
+            int eq_idx = global_gf2_num_eqs;
+            uint8_t rhs = 0;
+            bool has_undecided = false;
             for (int i = 0; i < count; i++) {
                 int e = edges[i];
-                global_gf2_matrix[eq_idx][e / 64] |= (1ULL << (e % 64));
+                if (e < 0 || e >= numEdges) continue;
+                if (edgeStates[e] == 0) {
+                    global_gf2_matrix[eq_idx][e / 64] |= (1ULL << (e % 64));
+                    has_undecided = true;
+                } else if (edgeStates[e] == 1) {
+                    rhs ^= 1;
+                }
             }
-            global_gf2_constants[eq_idx] = 0;
+            if (has_undecided || rhs != 0) {
+                global_gf2_constants[eq_idx] = rhs;
+                global_gf2_num_eqs++;
+            }
         }
     }
     
-    // 3. Gaussian Elimination to RREF
+    // 3. Gaussian Elimination to RREF (only over undecided edge columns)
     int pivot_row = 0;
     for (int c = 0; c < global_gf2_num_vars && pivot_row < global_gf2_num_eqs; c++) {
+        if (edgeStates[c] != 0) continue;
         int best_r = -1;
         for (int r = pivot_row; r < global_gf2_num_eqs; r++) {
             if (global_gf2_matrix[r][c / 64] & (1ULL << (c % 64))) {
@@ -1460,53 +1529,62 @@ static bool updateGlobalGF2(int e, int val) {
 }
 
 static bool batchUpdateGlobalGF2() {
-    if (gf2_queue_head == gf2_queue_tail) return true;
+    bool just_initialized = false;
+    if (!gf2_initialized) {
+        initGlobalGF2();
+        gf2_initialized = true;
+        just_initialized = true;
+    } else if (gf2_queue_head == gf2_queue_tail) {
+        return true;
+    }
     
     bool row_modified[MAX_GF2_EQS] = {false};
     
-    // 1. 全てのエッジを一括して行列から消去する
-    while (gf2_queue_head < gf2_queue_tail) {
-        int e = gf2_update_queue[gf2_queue_head++];
-        int val = (edgeStates[e] == 1) ? 1 : 0;
-        
-        for (int r = 0; r < global_gf2_num_eqs; r++) {
-            if (global_gf2_matrix[r][e / 64] & (1ULL << (e % 64))) {
-                global_gf2_matrix[r][e / 64] &= ~(1ULL << (e % 64));
-                global_gf2_constants[r] ^= val;
-                row_modified[r] = true;
-                
-                if (global_gf2_pivot[r] == e) {
-                    global_gf2_pivot[r] = -1; // ピボットを喪失
+    if (!just_initialized) {
+        // 1. 全てのエッジを一括して行列から消去する
+        while (gf2_queue_head < gf2_queue_tail) {
+            int e = gf2_update_queue[gf2_queue_head++];
+            int val = (edgeStates[e] == 1) ? 1 : 0;
+            
+            for (int r = 0; r < global_gf2_num_eqs; r++) {
+                if (global_gf2_matrix[r][e / 64] & (1ULL << (e % 64))) {
+                    global_gf2_matrix[r][e / 64] &= ~(1ULL << (e % 64));
+                    global_gf2_constants[r] ^= val;
+                    row_modified[r] = true;
+                    
+                    if (global_gf2_pivot[r] == e) {
+                        global_gf2_pivot[r] = -1; // ピボットを喪失
+                    }
                 }
             }
         }
-    }
-    
-    // 2. ピボットを失った行の再ピボット選択と掃き出し
-    for (int r = 0; r < global_gf2_num_eqs; r++) {
-        if (global_gf2_pivot[r] == -1 && row_modified[r]) {
-            int new_pivot = -1;
-            for (int w = 0; w < global_gf2_words; w++) {
-                if (global_gf2_matrix[r][w] != 0) {
-                    new_pivot = w * 64 + __builtin_ctzll(global_gf2_matrix[r][w]);
-                    break;
-                }
-            }
-            global_gf2_pivot[r] = new_pivot;
-            
-            if (new_pivot != -1) {
-                for (int i = 0; i < global_gf2_num_eqs; i++) {
-                    if (i != r && (global_gf2_matrix[i][new_pivot / 64] & (1ULL << (new_pivot % 64)))) {
-                        for (int w = 0; w < global_gf2_words; w++) {
-                            global_gf2_matrix[i][w] ^= global_gf2_matrix[r][w];
-                        }
-                        global_gf2_constants[i] ^= global_gf2_constants[r];
-                        row_modified[i] = true; // 他の行も更新された
+        
+        // 2. ピボットを失った行の再ピボット選択と掃き出し
+        for (int r = 0; r < global_gf2_num_eqs; r++) {
+            if (global_gf2_pivot[r] == -1 && row_modified[r]) {
+                int new_pivot = -1;
+                for (int w = 0; w < global_gf2_words; w++) {
+                    if (global_gf2_matrix[r][w] != 0) {
+                        new_pivot = w * 64 + __builtin_ctzll(global_gf2_matrix[r][w]);
+                        break;
                     }
                 }
-            } else {
-                if (global_gf2_constants[r] != 0) {
-                    return false; // 矛盾発生
+                global_gf2_pivot[r] = new_pivot;
+                
+                if (new_pivot != -1) {
+                    for (int i = 0; i < global_gf2_num_eqs; i++) {
+                        if (i != r && (global_gf2_matrix[i][new_pivot / 64] & (1ULL << (new_pivot % 64)))) {
+                            for (int w = 0; w < global_gf2_words; w++) {
+                                global_gf2_matrix[i][w] ^= global_gf2_matrix[r][w];
+                            }
+                            global_gf2_constants[i] ^= global_gf2_constants[r];
+                            row_modified[i] = true; // 他の行も更新された
+                        }
+                    }
+                } else {
+                    if (global_gf2_constants[r] != 0) {
+                        return false; // 矛盾発生
+                    }
                 }
             }
         }
@@ -1514,7 +1592,11 @@ static bool batchUpdateGlobalGF2() {
     
     // 3. 値が確定できる変数を探す
     for (int r = 0; r < global_gf2_num_eqs; r++) {
-        if (row_modified[r] && global_gf2_pivot[r] != -1) {
+        if (just_initialized || row_modified[r]) {
+            if (global_gf2_pivot[r] == -1) {
+                if (global_gf2_constants[r] != 0) return false;
+                continue;
+            }
             int popcount = 0;
             for (int w = 0; w < global_gf2_words; w++) {
                 popcount += __builtin_popcountll(global_gf2_matrix[r][w]);
@@ -1547,16 +1629,9 @@ bool applyStaticRules_internal() {
     dsuInitFromCurrent();
     clearStacks();
     
-    if (enableGF2) {
-        initGlobalGF2();
-        
-        // Sync pre-existing edges into the GF2 update queue.
-        for (int i = 0; i < numEdges; i++) {
-            if (edgeStates[i] != 0) {
-                gf2_update_queue[gf2_queue_tail++] = i;
-            }
-        }
-    }
+    gf2_initialized = false;
+    gf2_queue_head = 0;
+    gf2_queue_tail = 0;
 
     dbgSource = "static_rules";
 
@@ -4267,7 +4342,7 @@ RECORD_AC3_TIME(115);
         }
             
         // Check Jordan Curve Parity (142) and Inside/Outside Coloring (144)
-        if (ac3_current_difficulty_limit >= DIFF_GLOBAL_1) {
+        if (ac3_current_difficulty_limit == DIFF_GLOBAL_1 || (ac3_current_difficulty_limit > DIFF_GLOBAL_1 && (isDoingLookahead || ac3_progress_flag))) {
             if (IS_RULE_ENABLED(142)) {
                 RECORD_AC3_TIME(142);
                 if (!deductJordanCurveParity()) AC3_RETURN_FALSE;
@@ -4279,14 +4354,14 @@ RECORD_AC3_TIME(115);
             }
         }
         
-        if (ac3_current_difficulty_limit >= DIFF_MEDIUM) {
+        if (ac3_current_difficulty_limit == DIFF_MEDIUM || (ac3_current_difficulty_limit > DIFF_MEDIUM && (isDoingLookahead || ac3_progress_flag))) {
             if (IS_RULE_ENABLED(143)) {
                 RECORD_AC3_TIME(143);
                 if (!applyVirtualPathLogic()) AC3_RETURN_FALSE;
             }
         }
 
-        if (ac3_current_difficulty_limit >= DIFF_HARD) {
+        if (ac3_current_difficulty_limit == DIFF_HARD || (ac3_current_difficulty_limit > DIFF_HARD && (isDoingLookahead || ac3_progress_flag))) {
             if (IS_RULE_ENABLED(133)) {
                 RECORD_AC3_TIME(133);
                 if (!applyAdvanced2Rules()) AC3_RETURN_FALSE;
@@ -4346,7 +4421,7 @@ RECORD_AC3_TIME(115);
         }
         
         bool cycleChanged = false;
-        if (ac3_current_difficulty_limit >= DIFF_GLOBAL_2) {
+        if (ac3_current_difficulty_limit == DIFF_GLOBAL_2 || (ac3_current_difficulty_limit > DIFF_GLOBAL_2 && (isDoingLookahead || ac3_progress_flag))) {
             if (IS_RULE_ENABLED(141)) {
                 RECORD_AC3_TIME(141);
                 for (int i = 0; i < numEdges; i++) {
@@ -4380,7 +4455,7 @@ RECORD_AC3_TIME(115);
         
         if (cellStackTop == 0 && dotStackTop == 0 && !cycleChanged) {
             // Only when absolutely everything is exhausted, run the O(V+E) Bridge Detection
-            if (ac3_current_difficulty_limit >=DIFF_GLOBAL_3) { 
+            if (ac3_current_difficulty_limit == DIFF_GLOBAL_3 || (ac3_current_difficulty_limit > DIFF_GLOBAL_3 && (isDoingLookahead || ac3_progress_flag))) { 
                 if (IS_RULE_ENABLED(152)) {
                     RECORD_AC3_TIME(152); 
                     if (!runUniversalParityCheck()) AC3_RETURN_FALSE; 
@@ -4388,7 +4463,7 @@ RECORD_AC3_TIME(115);
                 }
             }
             
-            if (ac3_current_difficulty_limit >=DIFF_EXTREME && !isDoingLookahead && !restrictLogicToLocal) {
+            if ((ac3_current_difficulty_limit == DIFF_EXTREME || (ac3_current_difficulty_limit > DIFF_EXTREME && ac3_progress_flag)) && !isDoingLookahead && !restrictLogicToLocal) {
                 if (IS_RULE_ENABLED(161)) {
                     RECORD_AC3_TIME(161);
                     if (!applyLUT()) AC3_RETURN_FALSE;
@@ -4418,13 +4493,13 @@ static inline bool deductIncremental() {
         // Lightweight simulative Look-ahead (3-tier)
         if (!isDoingLookahead) {
             int ret = 0;
-            if (ac3_current_difficulty_limit >= DIFF_GLOBAL_4) {
+            if (ac3_current_difficulty_limit == DIFF_GLOBAL_4) {
                 // Tier 3: Full sim-lookahead on all edges (difficulty 9)
                 ret = applyLightweightLookahead_Full();
-            } else if (ac3_current_difficulty_limit >= DIFF_EXTREME) {
+            } else if (ac3_current_difficulty_limit == DIFF_EXTREME) {
                 // Tier 2: Contradiction detection from endpoints (difficulty 8)
                 ret = applyLightweightLookahead_Endpoint();
-            } else if (ac3_current_difficulty_limit >= DIFF_GLOBAL_3) {
+            } else if (ac3_current_difficulty_limit == DIFF_GLOBAL_3) {
                 // Tier 1: Loop detection only from endpoints (difficulty 7)
                 ret = applyLightweightLookahead_LoopOnly();
             }
@@ -4438,7 +4513,7 @@ static inline bool deductIncremental() {
             }
             
             // GF2 Parity Check as last resort (Difficulty 9)
-            if (enableGF2 && gf2_queue_head < gf2_queue_tail && ac3_current_difficulty_limit >= DIFF_GLOBAL_4) {
+            if (enableGF2 && (!gf2_initialized || gf2_queue_head < gf2_queue_tail) && ac3_current_difficulty_limit == DIFF_GLOBAL_4) {
                 RECORD_AC3_TIME(151);
                 if (!batchUpdateGlobalGF2()) {
                     perf_ac3 += emscripten_get_now() - t0;
@@ -4488,8 +4563,13 @@ bool deduct() {
             ac3_current_difficulty_limit = 1;
         } else {
             ac3_current_difficulty_limit++;
-            for (int r = 0; r <= rows; r++) { for (int c = 0; c <= cols; c++) pushDot(r, c); }
-            for (int r = 0; r < rows; r++) { for (int c = 0; c < cols; c++) pushCell(r, c); }
+            if (ac3_current_difficulty_limit == DIFF_GLOBAL_1 && !IS_RULE_ENABLED(142) && !IS_RULE_ENABLED(144)) {
+                ac3_current_difficulty_limit++;
+            }
+            if (ac3_current_difficulty_limit <= DIFF_HARD) {
+                for (int r = 0; r <= rows; r++) { for (int c = 0; c <= cols; c++) pushDot(r, c); }
+                for (int r = 0; r < rows; r++) { for (int c = 0; c < cols; c++) pushCell(r, c); }
+            }
         }
     }
     return true;
@@ -4767,6 +4847,7 @@ int lookaheadForcedEdgesTotal = 0;
 
 int check_human_solvability() {
     last_solved_max_difficulty = 1;
+    deduction_history_count = 0;
     dsuInitFromCurrent();
     clearStacks();
     
@@ -4787,6 +4868,7 @@ int check_human_solvability() {
                 int edges_before = 0;
                 for(int i=0; i<numEdges; i++) if (edgeStates[i] != 0) edges_before++;
                 
+                ac3_progress_flag = false;
                 if (!deductIncremental()) {
                     return -11;
                 }
@@ -4802,8 +4884,13 @@ int check_human_solvability() {
                     progressInPhase = true;
                 } else {
                     ac3_current_difficulty_limit++;
-                    for (int r = 0; r <= rows; r++) { for (int c = 0; c <= cols; c++) pushDot(r, c); }
-                    for (int r = 0; r < rows; r++) { for (int c = 0; c < cols; c++) pushCell(r, c); }
+                    if (ac3_current_difficulty_limit == DIFF_GLOBAL_1 && !IS_RULE_ENABLED(142) && !IS_RULE_ENABLED(144)) {
+                        ac3_current_difficulty_limit++;
+                    }
+                    if (ac3_current_difficulty_limit <= DIFF_HARD) {
+                        for (int r = 0; r <= rows; r++) { for (int c = 0; c <= cols; c++) pushDot(r, c); }
+                        for (int r = 0; r < rows; r++) { for (int c = 0; c < cols; c++) pushCell(r, c); }
+                    }
                 }
                 
                 bool allDecided = true;
@@ -4823,7 +4910,9 @@ int check_human_solvability() {
             ac3_current_difficulty_limit = 1;
             while (ac3_current_difficulty_limit <= solver_max_difficulty) {
                 ac3_progress_flag = false;
+                int hist_before = deduction_history_count;
                 if (!deductIncremental()) return 0;
+                int edges_deduced = deduction_history_count - hist_before;
                 
                 if (ac3_progress_flag) {
                     if (ac3_current_difficulty_limit > last_solved_max_difficulty) {
@@ -4831,21 +4920,28 @@ int check_human_solvability() {
                     }
                     if (ac3_current_difficulty_limit >= hard_technique_threshold) {
                         // Hard technique was needed for this breakthrough
-                        if (hard_breakthrough_count > 0 && easy_cascade_count < MIN_EASY_CASCADE) {
+                        if (solver_max_difficulty < DIFF_EXTREME && hard_breakthrough_count > 0 && easy_cascade_count > 0 && easy_cascade_count < MIN_EASY_CASCADE) {
                             return -3; // Solvable but poor tokiaji: insufficient easy cascade after hard step
                         }
-                        hard_breakthrough_count++;
+                        if (hard_breakthrough_count == 0 || easy_cascade_count > 0) {
+                            hard_breakthrough_count++;
+                        }
                         easy_cascade_count = 0;
                     } else {
-                        // Easy/medium technique made progress - accumulate easy cascade step count
-                        easy_cascade_count++;
+                        // Easy/medium technique made progress - accumulate actual deduced edge count
+                        easy_cascade_count += (edges_deduced > 0) ? edges_deduced : 1;
                     }
                     ac3_current_difficulty_limit = 1; // Progress! Reset to easy rules
                     progressInPhase = true;
                 } else {
                     ac3_current_difficulty_limit++; // No progress, escalate
-                    for (int r = 0; r <= rows; r++) { for (int c = 0; c <= cols; c++) pushDot(r, c); }
-                    for (int r = 0; r < rows; r++) { for (int c = 0; c < cols; c++) pushCell(r, c); }
+                    if (ac3_current_difficulty_limit == DIFF_GLOBAL_1 && !IS_RULE_ENABLED(142) && !IS_RULE_ENABLED(144)) {
+                        ac3_current_difficulty_limit++;
+                    }
+                    if (ac3_current_difficulty_limit <= DIFF_HARD) {
+                        for (int r = 0; r <= rows; r++) { for (int c = 0; c <= cols; c++) pushDot(r, c); }
+                        for (int r = 0; r < rows; r++) { for (int c = 0; c < cols; c++) pushCell(r, c); }
+                    }
                 }
                 
                 bool allDecided = true;
@@ -4886,6 +4982,7 @@ int check_human_solvability() {
                 
                 dsuRollback(checkpoint);
                 memcpy(edgeStates, backupEdges, numEdges);
+                gf2_initialized = false;
                 gf2_queue_head = 0; gf2_queue_tail = 0;
                 clearStacks();
                 
@@ -4934,6 +5031,7 @@ int check_human_solvability() {
                 
                 dsuRollback(checkpoint);
                 memcpy(edgeStates, backupEdges, numEdges);
+                gf2_initialized = false;
                 gf2_queue_head = 0; gf2_queue_tail = 0;
                 clearStacks();
                 
@@ -5004,6 +5102,7 @@ int apply_lookahead_once() {
             
             dsuRollback(checkpoint);
             memcpy(edgeStates, backupEdges, numEdges);
+            gf2_initialized = false;
             gf2_queue_head = 0; gf2_queue_tail = 0;
             clearStacks();
             
@@ -5885,96 +5984,139 @@ static void generate_puzzle_wasm_internal(const char* difficulty) {
     printf("Initial Board Solvability check: %d\n", initSolvable);
 
 
-    // Pass 2: General removal (Batched)
+    // Pass 2: General removal (Batched) with mid-pass checkpoint for fast symmetric rewind
+    int minReqDiff = get_min_required_difficulty(difficulty);
+    bool isEasy = (strcmp(difficulty, "Easy") == 0 || strcmp(difficulty, "easy") == 0);
+    static int8_t checkpointClues[MAX_CELLS];
+    int checkpointClueCount = currentClueCount;
+    int checkpointPairIdx = 0;
+    bool hasCheckpoint = false;
+    int rewindCount = 0;
+    int maxRewinds = (!isEasy && minReqDiff >= DIFF_EXTREME) ? 3 : 0;
+
     int batchSize = 16;
+    int consecutiveBatchSuccess = 0;
     int i = 0;
-    while (i < pairCount && currentClueCount > targetKeepCount) {
-        int actualBatch = 0;
-        int savedCluesA[24];
-        int savedCluesB[24];
-        int savedIndices[24];
-        int batchRemovedClues = 0;
+    while (true) {
+        while (i < pairCount && currentClueCount > targetKeepCount) {
+            if (!hasCheckpoint && maxRewinds > 0 && i >= (pairCount * 35) / 100) {
+                memcpy(checkpointClues, clues, totalCells);
+                checkpointClueCount = currentClueCount;
+                checkpointPairIdx = i;
+                hasCheckpoint = true;
+            }
 
-        int b = 0;
-        for (; b < batchSize && i + b < pairCount && currentClueCount - batchRemovedClues > targetKeepCount; b++) {
-            int idx = i + b;
-            int cellA = pairs[idx].cellA;
-            if (cellA == -1) continue; // Skip if removed in Pass 1
-            int cellB = pairs[idx].cellB;
-            
-            int8_t valA = clues[cellA];
-            int8_t valB = clues[cellB];
-            
-            if (valA == -1 && valB == -1) continue;
+            int actualBatch = 0;
+            int savedCluesA[24];
+            int savedCluesB[24];
+            int savedIndices[24];
+            int batchRemovedClues = 0;
 
-            if ((strcmp(difficulty, "Easy") == 0 || strcmp(difficulty, "easy") == 0) && (valA == 3 || valB == 3) && ((double)rand() / RAND_MAX) < 0.8) {
+            int b = 0;
+            for (; b < batchSize && i + b < pairCount && currentClueCount - batchRemovedClues > targetKeepCount; b++) {
+                int idx = i + b;
+                int cellA = pairs[idx].cellA;
+                if (cellA == -1) continue; // Skip if removed in Pass 1
+                int cellB = pairs[idx].cellB;
+                
+                int8_t valA = clues[cellA];
+                int8_t valB = clues[cellB];
+                
+                if (valA == -1 && valB == -1) continue;
+
+                if (isEasy && (valA == 3 || valB == 3) && ((double)rand() / RAND_MAX) < 0.8) {
+                    continue;
+                }
+
+                savedCluesA[actualBatch] = valA;
+                savedCluesB[actualBatch] = valB;
+                savedIndices[actualBatch] = idx;
+                actualBatch++;
+                
+                clues[cellA] = -1;
+                clues[cellB] = -1;
+                batchRemovedClues += (cellA == cellB) ? 1 : 2;
+            }
+
+            if (actualBatch == 0) {
+                i += (b == 0) ? 1 : b;
                 continue;
             }
 
-            savedCluesA[actualBatch] = valA;
-            savedCluesB[actualBatch] = valB;
-            savedIndices[actualBatch] = idx;
-            actualBatch++;
-            
-            clues[cellA] = -1;
-            clues[cellB] = -1;
-            batchRemovedClues += (cellA == cellB) ? 1 : 2;
+            currentClueCount -= batchRemovedClues;
+
+            bool batchSolvable = checkSolvability(difficulty);
+
+            if (batchSolvable) {
+                // Batch removal successful
+                i += b;
+                consecutiveBatchSuccess++;
+                if (consecutiveBatchSuccess >= 2 && batchSize < 4 && i < (pairCount * 55) / 100) {
+                    batchSize *= 2;
+                    consecutiveBatchSuccess = 0;
+                }
+            } else {
+                // Batch failed! Rollback
+                consecutiveBatchSuccess = 0;
+                for (int k = 0; k < actualBatch; k++) {
+                    int idx = savedIndices[k];
+                    int cellA = pairs[idx].cellA;
+                    int cellB = pairs[idx].cellB;
+                    clues[cellA] = savedCluesA[k];
+                    clues[cellB] = savedCluesB[k];
+                }
+                currentClueCount += batchRemovedClues;
+                
+                if (batchSize > 1) {
+                    batchSize /= 2; // Progressively halve the batch size
+                } else {
+                    // If batchSize is already 1, we just tried removing 1 pair and it failed. Skip this pair.
+                    i++;
+                }
+            }
+
+            if ((i) % 10 == 0 || batchSize > 1) {
+                printf("[C Generator] Progress: Checked %d/%d pairs | Clues remaining: %d | FastPath: %d | Timeouts: %d | BatchSize: %d | LookaheadTests: %d\n",
+                       i, pairCount, currentClueCount, fastPathCount, debugTimeoutCount, batchSize, lookaheadEdgeTests);
+#ifdef __EMSCRIPTEN__
+                EM_ASM({
+                    if (typeof self !== 'undefined' && typeof self.reportProgress === 'function') {
+                        self.reportProgress($0, $1);
+                    }
+                }, i, pairCount);
+#endif
+            }
         }
 
-        if (actualBatch == 0) {
-            i += (b == 0) ? 1 : b;
+        checkSolvability(difficulty);
+        if (last_solved_max_difficulty < minReqDiff && hasCheckpoint && rewindCount < maxRewinds) {
+            rewindCount++;
+            printf("[C Generator] Reached Max Diff %d < %d after Pass 2. Rewinding to mid-Pass-2 checkpoint (rewind %d/%d)...\n",
+                   last_solved_max_difficulty, minReqDiff, rewindCount, maxRewinds);
+            memcpy(clues, checkpointClues, totalCells);
+            currentClueCount = checkpointClueCount;
+            i = checkpointPairIdx;
+            batchSize = 2;
+            consecutiveBatchSuccess = 0;
+            // Re-shuffle remaining pairs from checkpointPairIdx to pairCount - 1
+            for (int k = pairCount - 1; k > checkpointPairIdx; k--) {
+                int j = checkpointPairIdx + (rand() % (k - checkpointPairIdx + 1));
+                CellPair temp = pairs[k];
+                pairs[k] = pairs[j];
+                pairs[j] = temp;
+            }
             continue;
         }
-
-        currentClueCount -= batchRemovedClues;
-
-        bool batchSolvable = checkSolvability(difficulty);
-
-        if (batchSolvable) {
-            // Batch removal successful
-            i += b;
-        } else {
-            // Batch failed! Rollback
-            for (int k = 0; k < actualBatch; k++) {
-                int idx = savedIndices[k];
-                int cellA = pairs[idx].cellA;
-                int cellB = pairs[idx].cellB;
-                clues[cellA] = savedCluesA[k];
-                clues[cellB] = savedCluesB[k];
-            }
-            currentClueCount += batchRemovedClues;
-            
-            if (batchSize > 1) {
-                batchSize /= 2; // Progressively halve the batch size
-            } else {
-                // If batchSize is already 1, we just tried removing 1 pair and it failed. Skip this pair.
-                i++;
-            }
-        }
-
-        if ((i) % 10 == 0 || batchSize > 1) {
-            printf("[C Generator] Progress: Checked %d/%d pairs | Clues remaining: %d | FastPath: %d | Timeouts: %d | BatchSize: %d | LookaheadTests: %d\n",
-                   i, pairCount, currentClueCount, fastPathCount, debugTimeoutCount, batchSize, lookaheadEdgeTests);
-#ifdef __EMSCRIPTEN__
-            EM_ASM({
-                if (typeof self !== 'undefined' && typeof self.reportProgress === 'function') {
-                    self.reportProgress($0, $1);
-                }
-            }, i, pairCount);
-#endif
-        }
+        break;
     }
 
     printf("[C Generator] Finished symmetric minimization! Final clues remaining: %d/%d (%d%%) | FastPath: %d/%d checks | LookaheadTests: %d | ForcedEdges: %d | StaticEdges: %d | LUTEdges: %d\n", 
            currentClueCount, totalCells, (currentClueCount * 100) / totalCells, fastPathCount, solvabilityChecks, lookaheadEdgeTests, lookaheadForcedEdgesTotal, staticRuleEdgesTotal, lutEdgesTotal);
 
-    // Pass 3: Asymmetric Single Clue Removal (For Master OR when min required difficulty is not yet reached)
-    int minReqDiff = get_min_required_difficulty(difficulty);
-    checkSolvability(difficulty);
+    // Pass 3: Asymmetric Single Clue Removal (Only when min required difficulty is not yet reached in Pass 2)
     printf("[C Generator] Difficulty Check after Pass 2: Reached Max Diff = %d, Required Min Diff = %d\n", last_solved_max_difficulty, minReqDiff);
 
-    bool isEasy = (strcmp(difficulty, "Easy") == 0 || strcmp(difficulty, "easy") == 0);
-    if (!isEasy && (strcmp(difficulty, "Master") == 0 || strcmp(difficulty, "master") == 0 || last_solved_max_difficulty < minReqDiff)) {
+    if (!isEasy && last_solved_max_difficulty < minReqDiff) {
         printf("[C Generator] Starting Asymmetric Single Clue Removal Pass 3 for %s (target min diff: %d)...\n", difficulty, minReqDiff);
         
         int singleClues[MAX_CELLS];
@@ -5994,7 +6136,7 @@ static void generate_puzzle_wasm_internal(const char* difficulty) {
         }
         
         int consecutiveFailures = 0;
-        int maxConsecutiveFailures = (totalCells > 400) ? 15 : 30;
+        int maxConsecutiveFailures = (totalCells > 400) ? 15 : 25;
 
         for (int idx = 0; idx < singleCount; idx++) {
             int cell = singleClues[idx];
@@ -6009,6 +6151,10 @@ static void generate_puzzle_wasm_internal(const char* difficulty) {
                 currentClueCount--;
                 consecutiveFailures = 0;
                 printf("[C Generator] Pass 3 removal successful! Clues remaining: %d | Reached Diff: %d\n", currentClueCount, last_solved_max_difficulty);
+                if (last_solved_max_difficulty >= minReqDiff) {
+                    printf("[C Generator] Target difficulty %d reached in Pass 3! Stopping asymmetric removal early.\n", last_solved_max_difficulty);
+                    break;
+                }
             } else {
                 clues[cell] = savedClue; // Rollback
                 consecutiveFailures++;
