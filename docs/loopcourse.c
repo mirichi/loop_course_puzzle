@@ -129,6 +129,7 @@ void set_solver_difficulty(const char* difficulty) {
         enableGF2 = false;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
+        solver_max_difficulty = DIFF_HARD; // Local deduction only (hop depths up to DIFF_HARD)
     } else if (strcmp(difficulty, "Medium") == 0 || strcmp(difficulty, "medium") == 0) {
         restrictLogicToLocal = false;
         enableGF2 = false;
@@ -327,11 +328,121 @@ bool applyLUT();
 void init_boundary_luts();
 bool applyBoundaryLUTs();
 
+// --- UNIFIED 4-BIT CORNER-PAIR & 16-STATE LOCAL DEDUCTION ENGINE ---
+static uint8_t cpCornerMasks[MAX_DOTS * 4];
+static uint8_t cpCornerHops[MAX_DOTS * 4];
+static bool cpTablesReady = false;
+
+// Cell bit layout: p in 0..15 -> bit0=T, bit1=R, bit2=B, bit3=L
+// Corner state2 = bitV | (bitH << 1): 0:TL=(L,T), 1:TR=(R,T), 2:BL=(L,B), 3:BR=(R,B)
+static uint16_t CP_CELL_CLUE_MASK[4];
+static uint16_t CP_EDGE_MASK[4][3];
+static uint16_t CP_CELL_CORNER_MASK[4][16];
+static uint32_t CP_CELL_OUT_LO[256];
+static uint32_t CP_CELL_OUT_HI[256];
+
+// Vertex bit layout: p in 0..15 -> bit0=U, bit1=D, bit2=L, bit3=R
+// Corner state2 = bitV | (bitH << 1): 0:NW=(U,L), 1:NE=(U,R), 2:SW=(D,L), 3:SE=(D,R)
+static uint16_t CP_VERT_VALID_MASK = 0;
+static uint16_t CP_VERT_CORNER_MASK[4][16];
+static uint32_t CP_VERT_OUT_LO[256];
+static uint32_t CP_VERT_OUT_HI[256];
+
+static void cpInitTables() {
+    if (cpTablesReady) return;
+    cpTablesReady = true;
+
+    for (int k = 0; k < 4; k++) CP_CELL_CLUE_MASK[k] = 0;
+    CP_VERT_VALID_MASK = 0;
+    for (int e = 0; e < 4; e++) {
+        for (int s = 0; s < 3; s++) CP_EDGE_MASK[e][s] = 0;
+        for (int m = 0; m < 16; m++) {
+            CP_CELL_CORNER_MASK[e][m] = 0;
+            CP_VERT_CORNER_MASK[e][m] = 0;
+        }
+    }
+
+    uint32_t cellPatOut[16];
+    uint32_t vertPatOut[16];
+
+    for (int p = 0; p < 16; p++) {
+        int b0 = p & 1;
+        int b1 = (p >> 1) & 1;
+        int b2 = (p >> 2) & 1;
+        int b3 = (p >> 3) & 1;
+        int sum = b0 + b1 + b2 + b3;
+
+        if (sum < 4) CP_CELL_CLUE_MASK[sum] |= (1u << p);
+        if (sum == 0 || sum == 2) CP_VERT_VALID_MASK |= (1u << p);
+
+        int bits[4] = { b0, b1, b2, b3 };
+        for (int e = 0; e < 4; e++) {
+            CP_EDGE_MASK[e][1] |= (1u << p);
+            if (bits[e] == 0) CP_EDGE_MASK[e][0] |= (1u << p);
+            else CP_EDGE_MASK[e][2] |= (1u << p);
+        }
+
+        int cc[4] = {
+            b3 | (b0 << 1),
+            b1 | (b0 << 1),
+            b3 | (b2 << 1),
+            b1 | (b2 << 1)
+        };
+        for (int m = 0; m < 16; m++) {
+            for (int q = 0; q < 4; q++) {
+                if ((m >> cc[q]) & 1) CP_CELL_CORNER_MASK[q][m] |= (1u << p);
+            }
+        }
+
+        cellPatOut[p] =
+            ((1u << b0) << 0) | ((1u << b1) << 2) | ((1u << b2) << 4) | ((1u << b3) << 6) |
+            ((1u << cc[0]) << 8) | ((1u << cc[1]) << 12) | ((1u << cc[2]) << 16) | ((1u << cc[3]) << 20);
+
+        int vc[4] = {
+            b0 | (b2 << 1),
+            b0 | (b3 << 1),
+            b1 | (b2 << 1),
+            b1 | (b3 << 1)
+        };
+        for (int m = 0; m < 16; m++) {
+            for (int q = 0; q < 4; q++) {
+                if ((m >> vc[q]) & 1) CP_VERT_CORNER_MASK[q][m] |= (1u << p);
+            }
+        }
+
+        vertPatOut[p] =
+            ((1u << b0) << 0) | ((1u << b1) << 2) | ((1u << b2) << 4) | ((1u << b3) << 6) |
+            ((1u << vc[0]) << 8) | ((1u << vc[1]) << 12) | ((1u << vc[2]) << 16) | ((1u << vc[3]) << 20);
+    }
+
+    for (int byteVal = 0; byteVal < 256; byteVal++) {
+        uint32_t cLo = 0, cHi = 0, vLo = 0, vHi = 0;
+        for (int bit = 0; bit < 8; bit++) {
+            if ((byteVal >> bit) & 1) {
+                cLo |= cellPatOut[bit];
+                cHi |= cellPatOut[bit + 8];
+                vLo |= vertPatOut[bit];
+                vHi |= vertPatOut[bit + 8];
+            }
+        }
+        CP_CELL_OUT_LO[byteVal] = cLo;
+        CP_CELL_OUT_HI[byteVal] = cHi;
+        CP_VERT_OUT_LO[byteVal] = vLo;
+        CP_VERT_OUT_HI[byteVal] = vHi;
+    }
+}
+
+static inline void cpReset() {
+    memset(cpCornerMasks, 0xF, numDots * 4);
+    memset(cpCornerHops, 0, numDots * 4);
+}
+
 // Precompute LUTs automatically when the WASM module is loaded
 __attribute__((constructor))
 void precompute_luts_on_startup() {
     init_lut();
     init_boundary_luts();
+    cpInitTables();
 }
 
 // API functions
@@ -339,6 +450,7 @@ EMSCRIPTEN_KEEPALIVE
 void init_grid(int r, int c) {
     init_lut();
     init_boundary_luts();
+    cpInitTables();
     rows = r;
     cols = c;
     numH = (r + 1) * c;
@@ -348,6 +460,7 @@ void init_grid(int r, int c) {
     memset(edgeStates, 0, sizeof(edgeStates));
     memset(clues, -1, sizeof(clues));
     edgeStates[numEdges] = -1; // Sentinel edge
+    cpReset();
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -392,17 +505,17 @@ EMSCRIPTEN_KEEPALIVE const char* get_ac3_rule_name(int idx) {
         case 102: return "Basic (Dot Line Limit)";
         case 103: return "Basic (Dot Constraint)";
         case 104: return "Basic (0 All Crosses)";
-        case 111: return "Easy (Corner 0)";
+        case 111: return "Local (Corner-Pair Hop 1-2)";
         case 112: return "Easy (Corner 3)";
         case 113: return "Easy (Adjacent 3s)";
         case 115: return "Medium (Clue 2 Diagonal Entry)";
-        case 121: return "Medium (Corner 2)";
+        case 121: return "Local (Corner-Pair Hop 3-4)";
         case 122: return "Medium (Diagonal 1)";
         case 123: return "Medium (Diagonal 3)";
         case 124: return "Medium (Universal SLE)";
         case 125: return "Medium (General 2 XOR)";
         case 126: return "Medium (Corner Dot Heuristic)";
-        case 131: return "Hard (Corner 3 Ext)";
+        case 131: return "Local (Corner-Pair Deep Chain)";
         case 132: return "Hard (Corner 2 Pair)";
         case 133: return "Hard (Advanced 2)";
         case 134: return "Hard (Line entering 3)";
@@ -1197,166 +1310,174 @@ static inline int getSafeEdgeState(int idx) {
     return idx == -1 ? -1 : edgeStates[idx];
 }
 
-// --- NEW 2-3 OPPOSITE EDGE LOGIC ---
-static inline bool check23OppositeEdgeLogic(int r, int c) {
-    int clue = clues[r * cols + c];
-    if (clue != 2) return true;
+static inline uint8_t cpEdgePairMask(int8_t sV, int8_t sH) {
+    uint8_t m = 0xF;
+    if (sV == -1) m &= 0x5;
+    else if (sV == 1) m &= 0xA;
+    if (sH == -1) m &= 0x3;
+    else if (sH == 1) m &= 0xC;
+    return m;
+}
 
-    // Right adjacent 3
-    if (c + 1 < cols && clues[r * cols + (c + 1)] == 3) {
-        if (getSafeEdgeState(getVEdgeIndex(r, c)) == -1) {
-            if (!setEdgeState(getVEdgeIndex(r, c + 2), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r - 1, c + 1), -1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r + 1, c + 1), -1)) return false;
+static inline void cpPushCornerNeighbors(int vr, int vc, int q) {
+    pushDot(vr, vc);
+    if (q == 0) { if (vr > 0 && vc > 0 && clues[(vr - 1) * cols + (vc - 1)] != -1) pushCell(vr - 1, vc - 1); }
+    else if (q == 1) { if (vr > 0 && vc < cols && clues[(vr - 1) * cols + vc] != -1) pushCell(vr - 1, vc); }
+    else if (q == 2) { if (vr < rows && vc > 0 && clues[vr * cols + (vc - 1)] != -1) pushCell(vr, vc - 1); }
+    else { if (vr < rows && vc < cols && clues[vr * cols + vc] != -1) pushCell(vr, vc); }
+}
+
+static inline int cpRuleIdForHop(int hop) {
+    if (hop <= 2) return 111;
+    if (hop <= 4) return 121;
+    return 131;
+}
+
+static inline bool cpProcessCell(int r, int c, int clue, int maxHop, int baseRuleId) {
+    int eT = r * cols + c;
+    int eR = numH + r * (cols + 1) + (c + 1);
+    int eB = (r + 1) * cols + c;
+    int eL = numH + r * (cols + 1) + c;
+
+    int8_t sT = edgeStates[eT];
+    int8_t sR = edgeStates[eR];
+    int8_t sB = edgeStates[eB];
+    int8_t sL = edgeStates[eL];
+
+    int cVr[4] = { r, r, r + 1, r + 1 };
+    int cVc[4] = { c, c + 1, c, c + 1 };
+    int cQ[4]  = { 3, 2, 1, 0 }; // TL=SE, TR=SW, BL=NE, BR=NW
+    int cIdx[4] = {
+        (cVr[0] * (cols + 1) + cVc[0]) * 4 + 3,
+        (cVr[1] * (cols + 1) + cVc[1]) * 4 + 2,
+        (cVr[2] * (cols + 1) + cVc[2]) * 4 + 1,
+        (cVr[3] * (cols + 1) + cVc[3]) * 4 + 0
+    };
+    uint8_t ePM[4] = {
+        cpEdgePairMask(sL, sT),
+        cpEdgePairMask(sR, sT),
+        cpEdgePairMask(sL, sB),
+        cpEdgePairMask(sR, sB)
+    };
+
+    uint16_t valid = CP_CELL_CLUE_MASK[clue] &
+                     CP_EDGE_MASK[0][sT + 1] &
+                     CP_EDGE_MASK[1][sR + 1] &
+                     CP_EDGE_MASK[2][sB + 1] &
+                     CP_EDGE_MASK[3][sL + 1];
+
+    int srcHop = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t curM = cpCornerMasks[cIdx[i]];
+        if (curM != 0xF && curM != ePM[i] && cpCornerHops[cIdx[i]] < maxHop) {
+            valid &= CP_CELL_CORNER_MASK[i][curM];
+            if (cpCornerHops[cIdx[i]] > srcHop) srcHop = cpCornerHops[cIdx[i]];
         }
     }
-    // Left adjacent 3
-    if (c - 1 >= 0 && clues[r * cols + (c - 1)] == 3) {
-        if (getSafeEdgeState(getVEdgeIndex(r, c + 1)) == -1) {
-            if (!setEdgeState(getVEdgeIndex(r, c - 1), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r - 1, c), -1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r + 1, c), -1)) return false;
+    if (valid == 0) return false;
+
+    uint32_t out = CP_CELL_OUT_LO[valid & 0xFF] | CP_CELL_OUT_HI[valid >> 8];
+
+    int edges[4] = { eT, eR, eB, eL };
+    int8_t est[4] = { sT, sR, sB, sL };
+    int edgeRule = cpRuleIdForHop(srcHop);
+    for (int i = 0; i < 4; i++) {
+        if (est[i] == 0) {
+            uint32_t u = (out >> (i * 2)) & 0x3u;
+            if (u == 1 || u == 2) {
+                if (ac3_current_rule_id != edgeRule) RECORD_AC3_TIME(edgeRule);
+                if (!setEdgeState(edges[i], (u == 2) ? 1 : -1)) return false;
+            }
         }
     }
-    // Bottom adjacent 3
-    if (r + 1 < rows && clues[(r + 1) * cols + c] == 3) {
-        if (getSafeEdgeState(getHEdgeIndex(r, c)) == -1) {
-            if (!setEdgeState(getHEdgeIndex(r + 2, c), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 1, c - 1), -1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 1, c + 1), -1)) return false;
-        }
-    }
-    // Top adjacent 3
-    if (r - 1 >= 0 && clues[(r - 1) * cols + c] == 3) {
-        if (getSafeEdgeState(getHEdgeIndex(r + 1, c)) == -1) {
-            if (!setEdgeState(getHEdgeIndex(r - 1, c), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r, c - 1), -1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r, c + 1), -1)) return false;
+    if (ac3_current_rule_id != baseRuleId) RECORD_AC3_TIME(baseRuleId);
+
+    sT = edgeStates[eT]; sR = edgeStates[eR]; sB = edgeStates[eB]; sL = edgeStates[eL];
+    ePM[0] = cpEdgePairMask(sL, sT);
+    ePM[1] = cpEdgePairMask(sR, sT);
+    ePM[2] = cpEdgePairMask(sL, sB);
+    ePM[3] = cpEdgePairMask(sR, sB);
+
+    for (int i = 0; i < 4; i++) {
+        uint8_t m = (uint8_t)((out >> (8 + i * 4)) & 0xFu);
+        uint8_t newM = cpCornerMasks[cIdx[i]] & m;
+        if (newM == 0) return false;
+        uint8_t newHop = (newM == ePM[i]) ? 0 : (uint8_t)((srcHop < 254) ? (srcHop + 1) : 254);
+        if (newM != cpCornerMasks[cIdx[i]] || newHop < cpCornerHops[cIdx[i]]) {
+            cpCornerMasks[cIdx[i]] = newM;
+            cpCornerHops[cIdx[i]] = newHop;
+            cpPushCornerNeighbors(cVr[i], cVc[i], cQ[i]);
         }
     }
     return true;
 }
 
-// --- NEW 2-3 CORNER LOGIC ---
-static inline bool check23CornerLogic(int r, int c) {
-    int clue = clues[r * cols + c];
-    if (clue != 2) return true;
+static inline bool cpProcessDot(int vr, int vc, int maxHop, int baseRuleId) {
+    int eU = (vr > 0)    ? (numH + (vr - 1) * (cols + 1) + vc) : numEdges;
+    int eD = (vr < rows) ? (numH + vr * (cols + 1) + vc)       : numEdges;
+    int eL = (vc > 0)    ? (vr * cols + (vc - 1))              : numEdges;
+    int eR = (vc < cols) ? (vr * cols + vc)                    : numEdges;
 
-    // Right adjacent 3
-    if (c + 1 < cols && clues[r * cols + (c + 1)] == 3) {
-        // Top-Left corner of 2: dot(r, c)
-        if (getSafeEdgeState(getVEdgeIndex(r - 1, c)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r, c - 1)) == -1) {
-            if (!setEdgeState(getHEdgeIndex(r, c + 1), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c + 2), 1)) return false;
-        }
-        // Bottom-Left corner of 2: dot(r+1, c)
-        if (getSafeEdgeState(getVEdgeIndex(r + 1, c)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r + 1, c - 1)) == -1) {
-            if (!setEdgeState(getHEdgeIndex(r + 1, c + 1), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c + 2), 1)) return false;
-        }
-    }
-    // Left adjacent 3
-    if (c - 1 >= 0 && clues[r * cols + (c - 1)] == 3) {
-        // Top-Right corner of 2: dot(r, c+1)
-        if (getSafeEdgeState(getVEdgeIndex(r - 1, c + 1)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r, c + 1)) == -1) {
-            if (!setEdgeState(getHEdgeIndex(r, c - 1), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c - 1), 1)) return false;
-        }
-        // Bottom-Right corner of 2: dot(r+1, c+1)
-        if (getSafeEdgeState(getVEdgeIndex(r + 1, c + 1)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r + 1, c + 1)) == -1) {
-            if (!setEdgeState(getHEdgeIndex(r + 1, c - 1), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c - 1), 1)) return false;
-        }
-    }
-    // Bottom adjacent 3
-    if (r + 1 < rows && clues[(r + 1) * cols + c] == 3) {
-        // Top-Left corner of 2: dot(r, c)
-        if (getSafeEdgeState(getVEdgeIndex(r - 1, c)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r, c - 1)) == -1) {
-            if (!setEdgeState(getVEdgeIndex(r + 1, c), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 2, c), 1)) return false;
-        }
-        // Top-Right corner of 2: dot(r, c+1)
-        if (getSafeEdgeState(getVEdgeIndex(r - 1, c + 1)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r, c + 1)) == -1) {
-            if (!setEdgeState(getVEdgeIndex(r + 1, c + 1), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 2, c), 1)) return false;
-        }
-    }
-    // Top adjacent 3
-    if (r - 1 >= 0 && clues[(r - 1) * cols + c] == 3) {
-        // Bottom-Left corner of 2: dot(r+1, c)
-        if (getSafeEdgeState(getVEdgeIndex(r + 1, c)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r + 1, c - 1)) == -1) {
-            if (!setEdgeState(getVEdgeIndex(r - 1, c), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r - 1, c), 1)) return false;
-        }
-        // Bottom-Right corner of 2: dot(r+1, c+1)
-        if (getSafeEdgeState(getVEdgeIndex(r + 1, c + 1)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r + 1, c + 1)) == -1) {
-            if (!setEdgeState(getVEdgeIndex(r - 1, c + 1), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r - 1, c), 1)) return false;
-        }
-    }
-    return true;
-}
+    int8_t sU = edgeStates[eU];
+    int8_t sD = edgeStates[eD];
+    int8_t sL = edgeStates[eL];
+    int8_t sR = edgeStates[eR];
 
-static inline bool check22CornerLogic(int r, int c) {
-    int clue = clues[r * cols + c];
-    if (clue != 2) return true;
+    int baseIdx = (vr * (cols + 1) + vc) * 4;
+    uint8_t ePM[4] = {
+        cpEdgePairMask(sU, sL),
+        cpEdgePairMask(sU, sR),
+        cpEdgePairMask(sD, sL),
+        cpEdgePairMask(sD, sR)
+    };
 
-    // Right adjacent 2
-    if (c + 1 < cols && clues[r * cols + (c + 1)] == 2) {
-        // Bottom outer corners: (r+1, c) and (r+1, c+2)
-        if (getSafeEdgeState(getVEdgeIndex(r + 1, c)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r + 1, c - 1)) == -1 &&
-            getSafeEdgeState(getVEdgeIndex(r + 1, c + 2)) == -1 &&
-            getSafeEdgeState(getHEdgeIndex(r + 1, c + 2)) == -1) {
-            
-            if (!setEdgeState(getVEdgeIndex(r, c), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 1, c), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c + 2), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 1, c + 1), 1)) return false;
-        }
-        // Top outer corners: (r, c) and (r, c+2)
-        if (getSafeEdgeState(getVEdgeIndex(r - 1, c)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r, c - 1)) == -1 &&
-            getSafeEdgeState(getVEdgeIndex(r - 1, c + 2)) == -1 &&
-            getSafeEdgeState(getHEdgeIndex(r, c + 2)) == -1) {
-            
-            if (!setEdgeState(getVEdgeIndex(r, c), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r, c), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c + 2), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r, c + 1), 1)) return false;
+    uint16_t valid = CP_VERT_VALID_MASK &
+                     CP_EDGE_MASK[0][sU + 1] &
+                     CP_EDGE_MASK[1][sD + 1] &
+                     CP_EDGE_MASK[2][sL + 1] &
+                     CP_EDGE_MASK[3][sR + 1];
+
+    int srcHop = 0;
+    for (int q = 0; q < 4; q++) {
+        uint8_t curM = cpCornerMasks[baseIdx + q];
+        if (curM != 0xF && curM != ePM[q] && cpCornerHops[baseIdx + q] < maxHop) {
+            valid &= CP_VERT_CORNER_MASK[q][curM];
+            if (cpCornerHops[baseIdx + q] > srcHop) srcHop = cpCornerHops[baseIdx + q];
         }
     }
-    // Bottom adjacent 2
-    if (r + 1 < rows && clues[(r + 1) * cols + c] == 2) {
-        // Left outer corners: (r, c) and (r+2, c)
-        if (getSafeEdgeState(getVEdgeIndex(r - 1, c)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r, c - 1)) == -1 &&
-            getSafeEdgeState(getVEdgeIndex(r + 2, c)) == -1 &&
-            getSafeEdgeState(getHEdgeIndex(r + 2, c - 1)) == -1) {
-            
-            if (!setEdgeState(getHEdgeIndex(r, c), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 2, c), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r + 1, c), 1)) return false;
+    if (valid == 0) return false;
+
+    uint32_t out = CP_VERT_OUT_LO[valid & 0xFF] | CP_VERT_OUT_HI[valid >> 8];
+
+    int edges[4] = { eU, eD, eL, eR };
+    int edgeRule = cpRuleIdForHop(srcHop);
+    for (int i = 0; i < 4; i++) {
+        int e = edges[i];
+        if (e != numEdges && edgeStates[e] == 0) {
+            uint32_t u = (out >> (i * 2)) & 0x3u;
+            if (u == 1 || u == 2) {
+                if (ac3_current_rule_id != edgeRule) RECORD_AC3_TIME(edgeRule);
+                if (!setEdgeState(e, (u == 2) ? 1 : -1)) return false;
+            }
         }
-        // Right outer corners: (r, c+1) and (r+2, c+1)
-        if (getSafeEdgeState(getVEdgeIndex(r - 1, c + 1)) == -1 && 
-            getSafeEdgeState(getHEdgeIndex(r, c + 1)) == -1 &&
-            getSafeEdgeState(getVEdgeIndex(r + 2, c + 1)) == -1 &&
-            getSafeEdgeState(getHEdgeIndex(r + 2, c + 1)) == -1) {
-            
-            if (!setEdgeState(getHEdgeIndex(r, c), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r, c + 1), 1)) return false;
-            if (!setEdgeState(getHEdgeIndex(r + 2, c), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(r + 1, c + 1), 1)) return false;
+    }
+    if (ac3_current_rule_id != baseRuleId) RECORD_AC3_TIME(baseRuleId);
+
+    sU = edgeStates[eU]; sD = edgeStates[eD]; sL = edgeStates[eL]; sR = edgeStates[eR];
+    ePM[0] = cpEdgePairMask(sU, sL);
+    ePM[1] = cpEdgePairMask(sU, sR);
+    ePM[2] = cpEdgePairMask(sD, sL);
+    ePM[3] = cpEdgePairMask(sD, sR);
+
+    for (int q = 0; q < 4; q++) {
+        uint8_t m = (uint8_t)((out >> (8 + q * 4)) & 0xFu);
+        uint8_t newM = cpCornerMasks[baseIdx + q] & m;
+        if (newM == 0) return false;
+        uint8_t newHop = (newM == ePM[q]) ? 0 : (uint8_t)((srcHop < 254) ? (srcHop + 1) : 254);
+        if (newM != cpCornerMasks[baseIdx + q] || newHop < cpCornerHops[baseIdx + q]) {
+            cpCornerMasks[baseIdx + q] = newM;
+            cpCornerHops[baseIdx + q] = newHop;
+            cpPushCornerNeighbors(vr, vc, q);
         }
     }
     return true;
@@ -1621,13 +1742,11 @@ static bool batchUpdateGlobalGF2() {
 
 #include "lut_module.h"
 
-static inline bool checkAndApplyDiagonal1s(int curr_r, int curr_c, int dr, int dc);
-static inline bool check121Pattern(int r, int c);
-
 EMSCRIPTEN_KEEPALIVE
 bool applyStaticRules_internal() {
     dsuInitFromCurrent();
     clearStacks();
+    cpReset();
     
     gf2_initialized = false;
     gf2_queue_head = 0;
@@ -1649,7 +1768,7 @@ bool applyStaticRules_internal() {
                 if (!setEdgeState(getVEdgeIndex(r, c + 1), -1)) return false;
             }
             
-            // Rule 2.1: Orthogonally Adjacent 3-3 Cells
+            // Rule 2.1: Orthogonally Adjacent 3-3 Cells (requires single-loop constraint)
             if (clue == 3) {
                 RECORD_AC3_TIME(113);
                 if (c + 1 < cols && clues[r * cols + (c + 1)] == 3) {
@@ -1664,28 +1783,6 @@ bool applyStaticRules_internal() {
                     int below = getVEdgeIndex(r + 1, c + 1);
                     if (above != -1 && !setEdgeState(above, -1)) return false;
                     if (below != -1 && !setEdgeState(below, -1)) return false;
-                    
-                    // Rule 2.1b: 3-3 Orthogonal with adjacent 2
-                    // Above left 3
-                    if (r - 1 >= 0 && clues[(r - 1) * cols + c] == 2) {
-                        if (!setEdgeState(getHEdgeIndex(r - 1, c), 1)) return false;
-                        if (!setEdgeState(getHEdgeIndex(r, c - 1), -1)) return false;
-                    }
-                    // Above right 3
-                    if (r - 1 >= 0 && clues[(r - 1) * cols + c + 1] == 2) {
-                        if (!setEdgeState(getHEdgeIndex(r - 1, c + 1), 1)) return false;
-                        if (!setEdgeState(getHEdgeIndex(r, c + 2), -1)) return false;
-                    }
-                    // Below left 3
-                    if (r + 1 < rows && clues[(r + 1) * cols + c] == 2) {
-                        if (!setEdgeState(getHEdgeIndex(r + 2, c), 1)) return false;
-                        if (!setEdgeState(getHEdgeIndex(r + 1, c - 1), -1)) return false;
-                    }
-                    // Below right 3
-                    if (r + 1 < rows && clues[(r + 1) * cols + c + 1] == 2) {
-                        if (!setEdgeState(getHEdgeIndex(r + 2, c + 1), 1)) return false;
-                        if (!setEdgeState(getHEdgeIndex(r + 1, c + 2), -1)) return false;
-                    }
                 }
                 if (r + 1 < rows && clues[(r + 1) * cols + c] == 3) {
                     int shared = getHEdgeIndex(r + 1, c);
@@ -1699,459 +1796,20 @@ bool applyStaticRules_internal() {
                     int rightwards = getHEdgeIndex(r + 1, c + 1);
                     if (leftwards != -1 && !setEdgeState(leftwards, -1)) return false;
                     if (rightwards != -1 && !setEdgeState(rightwards, -1)) return false;
-                    
-                    // Rule 2.1b: 3-3 Orthogonal with adjacent 2
-                    // Left of top 3
-                    if (c - 1 >= 0 && clues[r * cols + c - 1] == 2) {
-                        if (!setEdgeState(getVEdgeIndex(r, c - 1), 1)) return false;
-                        if (!setEdgeState(getVEdgeIndex(r - 1, c), -1)) return false;
-                    }
-                    // Left of bottom 3
-                    if (c - 1 >= 0 && clues[(r + 1) * cols + c - 1] == 2) {
-                        if (!setEdgeState(getVEdgeIndex(r + 1, c - 1), 1)) return false;
-                        if (!setEdgeState(getVEdgeIndex(r + 2, c), -1)) return false;
-                    }
-                    // Right of top 3
-                    if (c + 1 < cols && clues[r * cols + c + 1] == 2) {
-                        if (!setEdgeState(getVEdgeIndex(r, c + 2), 1)) return false;
-                        if (!setEdgeState(getVEdgeIndex(r - 1, c + 1), -1)) return false;
-                    }
-                    // Right of bottom 3
-                    if (c + 1 < cols && clues[(r + 1) * cols + c + 1] == 2) {
-                        if (!setEdgeState(getVEdgeIndex(r + 1, c + 2), 1)) return false;
-                        if (!setEdgeState(getVEdgeIndex(r + 2, c + 1), -1)) return false;
-                    }
-                }
-            }
-            
-            // Rule 2.1c: Clue 3 surrounded by two 1s forming a corner
-            if (clue == 3) {
-                RECORD_AC3_TIME(131);
-                // Top-Right Corner (1 at Top, 1 at Right)
-                if (r - 1 >= 0 && c + 1 < cols && clues[(r - 1) * cols + c] == 1 && clues[r * cols + c + 1] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(r - 1, c), -1)) return false; // Top of Top 1
-                    if (!setEdgeState(getVEdgeIndex(r - 1, c), -1)) return false; // Left of Top 1
-                    if (!setEdgeState(getVEdgeIndex(r, c + 2), -1)) return false; // Right of Right 1
-                    if (!setEdgeState(getHEdgeIndex(r + 1, c + 1), -1)) return false; // Bottom of Right 1
-                }
-                // Top-Left Corner (1 at Top, 1 at Left)
-                if (r - 1 >= 0 && c - 1 >= 0 && clues[(r - 1) * cols + c] == 1 && clues[r * cols + c - 1] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(r - 1, c), -1)) return false; // Top of Top 1
-                    if (!setEdgeState(getVEdgeIndex(r - 1, c + 1), -1)) return false; // Right of Top 1
-                    if (!setEdgeState(getVEdgeIndex(r, c - 1), -1)) return false; // Left of Left 1
-                    if (!setEdgeState(getHEdgeIndex(r + 1, c - 1), -1)) return false; // Bottom of Left 1
-                }
-                // Bottom-Left Corner (1 at Bottom, 1 at Left)
-                if (r + 1 < rows && c - 1 >= 0 && clues[(r + 1) * cols + c] == 1 && clues[r * cols + c - 1] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(r + 2, c), -1)) return false; // Bottom of Bottom 1
-                    if (!setEdgeState(getVEdgeIndex(r + 1, c + 1), -1)) return false; // Right of Bottom 1
-                    if (!setEdgeState(getVEdgeIndex(r, c - 1), -1)) return false; // Left of Left 1
-                    if (!setEdgeState(getHEdgeIndex(r, c - 1), -1)) return false; // Top of Left 1
-                }
-                // Bottom-Right Corner (1 at Bottom, 1 at Right)
-                if (r + 1 < rows && c + 1 < cols && clues[(r + 1) * cols + c] == 1 && clues[r * cols + c + 1] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(r + 2, c), -1)) return false; // Bottom of Bottom 1
-                    if (!setEdgeState(getVEdgeIndex(r + 1, c), -1)) return false; // Left of Bottom 1
-                    if (!setEdgeState(getVEdgeIndex(r, c + 2), -1)) return false; // Right of Right 1
-                    if (!setEdgeState(getHEdgeIndex(r, c + 1), -1)) return false; // Top of Right 1
-                }
-            }
-            
-            // Rule 2.1d: 1 and 3 adjacent along the grid border
-            if (clue == 3) {
-                // Top border
-                if (r == 0) {
-                    if (c - 1 >= 0 && clues[0 * cols + c - 1] == 1) { // 1 is on the left
-                        if (!setEdgeState(getHEdgeIndex(0, c), 1)) return false; // Top of 3
-                        if (!setEdgeState(getVEdgeIndex(0, c - 1), -1)) return false; // Left of 1
-                        if (!setEdgeState(getHEdgeIndex(1, c - 1), -1)) return false; // Bottom of 1
-                    }
-                    if (c + 1 < cols && clues[0 * cols + c + 1] == 1) { // 1 is on the right
-                        if (!setEdgeState(getHEdgeIndex(0, c), 1)) return false; // Top of 3
-                        if (!setEdgeState(getVEdgeIndex(0, c + 2), -1)) return false; // Right of 1
-                        if (!setEdgeState(getHEdgeIndex(1, c + 1), -1)) return false; // Bottom of 1
-                    }
-                }
-                // Bottom border
-                if (r == rows - 1) {
-                    if (c - 1 >= 0 && clues[(rows - 1) * cols + c - 1] == 1) { // 1 is on the left
-                        if (!setEdgeState(getHEdgeIndex(rows, c), 1)) return false; // Bottom of 3
-                        if (!setEdgeState(getVEdgeIndex(rows - 1, c - 1), -1)) return false; // Left of 1
-                        if (!setEdgeState(getHEdgeIndex(rows - 1, c - 1), -1)) return false; // Top of 1
-                    }
-                    if (c + 1 < cols && clues[(rows - 1) * cols + c + 1] == 1) { // 1 is on the right
-                        if (!setEdgeState(getHEdgeIndex(rows, c), 1)) return false; // Bottom of 3
-                        if (!setEdgeState(getVEdgeIndex(rows - 1, c + 2), -1)) return false; // Right of 1
-                        if (!setEdgeState(getHEdgeIndex(rows - 1, c + 1), -1)) return false; // Top of 1
-                    }
-                }
-                // Left border
-                if (c == 0) {
-                    if (r - 1 >= 0 && clues[(r - 1) * cols + 0] == 1) { // 1 is above
-                        if (!setEdgeState(getVEdgeIndex(r, 0), 1)) return false; // Left of 3
-                        if (!setEdgeState(getHEdgeIndex(r - 1, 0), -1)) return false; // Top of 1
-                        if (!setEdgeState(getVEdgeIndex(r - 1, 1), -1)) return false; // Right of 1
-                    }
-                    if (r + 1 < rows && clues[(r + 1) * cols + 0] == 1) { // 1 is below
-                        if (!setEdgeState(getVEdgeIndex(r, 0), 1)) return false; // Left of 3
-                        if (!setEdgeState(getHEdgeIndex(r + 2, 0), -1)) return false; // Bottom of 1
-                        if (!setEdgeState(getVEdgeIndex(r + 1, 1), -1)) return false; // Right of 1
-                    }
-                }
-                // Right border
-                if (c == cols - 1) {
-                    if (r - 1 >= 0 && clues[(r - 1) * cols + cols - 1] == 1) { // 1 is above
-                        if (!setEdgeState(getVEdgeIndex(r, cols), 1)) return false; // Right of 3
-                        if (!setEdgeState(getHEdgeIndex(r - 1, cols - 1), -1)) return false; // Top of 1
-                        if (!setEdgeState(getVEdgeIndex(r - 1, cols - 1), -1)) return false; // Left of 1
-                    }
-                    if (r + 1 < rows && clues[(r + 1) * cols + cols - 1] == 1) { // 1 is below
-                        if (!setEdgeState(getVEdgeIndex(r, cols), 1)) return false; // Right of 3
-                        if (!setEdgeState(getHEdgeIndex(r + 2, cols - 1), -1)) return false; // Bottom of 1
-                        if (!setEdgeState(getVEdgeIndex(r + 1, cols - 1), -1)) return false; // Left of 1
-                    }
-                }
-            }
-            
-            // Rule 2.1e: 3-2-3 along the grid border
-            if (clue == 2 && rows * cols > 3) {
-                // Top border
-                if (r == 0 && c - 1 >= 0 && c + 1 < cols && clues[0 * cols + c - 1] == 3 && clues[0 * cols + c + 1] == 3) {
-                    if (!setEdgeState(getHEdgeIndex(1, c), -1)) return false; // Bottom of 2
-                }
-                // Bottom border
-                if (r == rows - 1 && c - 1 >= 0 && c + 1 < cols && clues[(rows - 1) * cols + c - 1] == 3 && clues[(rows - 1) * cols + c + 1] == 3) {
-                    if (!setEdgeState(getHEdgeIndex(rows - 1, c), -1)) return false; // Top of 2
-                }
-                // Left border
-                if (c == 0 && r - 1 >= 0 && r + 1 < rows && clues[(r - 1) * cols + 0] == 3 && clues[(r + 1) * cols + 0] == 3) {
-                    if (!setEdgeState(getVEdgeIndex(r, 1), -1)) return false; // Right of 2
-                }
-                // Right border
-                if (c == cols - 1 && r - 1 >= 0 && r + 1 < rows && clues[(r - 1) * cols + cols - 1] == 3 && clues[(r + 1) * cols + cols - 1] == 3) {
-                    if (!setEdgeState(getVEdgeIndex(r, cols - 1), -1)) return false; // Left of 2
-                }
-            }
-            
-            // Rule 2.1f: 2 surrounded by three 1s
-            if (clue == 2) {
-                // Top, Left, Right are 1s -> Top of Top 1 is X
-                if (r - 1 >= 0 && c - 1 >= 0 && c + 1 < cols && 
-                    clues[(r - 1) * cols + c] == 1 && clues[r * cols + c - 1] == 1 && clues[r * cols + c + 1] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(r - 1, c), -1)) return false;
-                }
-                // Bottom, Left, Right are 1s -> Bottom of Bottom 1 is X
-                if (r + 1 < rows && c - 1 >= 0 && c + 1 < cols && 
-                    clues[(r + 1) * cols + c] == 1 && clues[r * cols + c - 1] == 1 && clues[r * cols + c + 1] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(r + 2, c), -1)) return false;
-                }
-                // Left, Top, Bottom are 1s -> Left of Left 1 is X
-                if (c - 1 >= 0 && r - 1 >= 0 && r + 1 < rows && 
-                    clues[r * cols + c - 1] == 1 && clues[(r - 1) * cols + c] == 1 && clues[(r + 1) * cols + c] == 1) {
-                    if (!setEdgeState(getVEdgeIndex(r, c - 1), -1)) return false;
-                }
-                // Right, Top, Bottom are 1s -> Right of Right 1 is X
-                if (c + 1 < cols && r - 1 >= 0 && r + 1 < rows && 
-                    clues[r * cols + c + 1] == 1 && clues[(r - 1) * cols + c] == 1 && clues[(r + 1) * cols + c] == 1) {
-                    if (!setEdgeState(getVEdgeIndex(r, c + 2), -1)) return false;
-                }
-            }
-            
-            // Rule 2.1g: 1-1 adjacent along the grid border
-            if (clue == 1) {
-                // Horizontal adjacency (along Top or Bottom border)
-                if (r == 0 || r == rows - 1) {
-                    if (c + 1 < cols && clues[r * cols + c + 1] == 1) {
-                        if (!setEdgeState(getVEdgeIndex(r, c + 1), -1)) return false; // Shared vertical edge
-                    }
-                }
-                // Vertical adjacency (along Left or Right border)
-                if (c == 0 || c == cols - 1) {
-                    if (r + 1 < rows && clues[(r + 1) * cols + c] == 1) {
-                        if (!setEdgeState(getHEdgeIndex(r + 1, c), -1)) return false; // Shared horizontal edge
-                    }
-                }
-            }
-            
-            // Rule 2.1h: 1-2-1 Pattern (General check + Border corner crosses)
-            if (clue == 2) {
-                if (!check121Pattern(r, c)) return false;
-                
-                // Border-specific corner crosses (only when on grid boundary)
-                if (r == 0 && c - 1 >= 0 && c + 1 < cols && clues[c - 1] == 1 && clues[c + 1] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(1, c - 1), -1)) return false;
-                    if (!setEdgeState(getVEdgeIndex(0, c - 1), -1)) return false;
-                    if (!setEdgeState(getHEdgeIndex(1, c + 1), -1)) return false;
-                    if (!setEdgeState(getVEdgeIndex(0, c + 2), -1)) return false;
-                }
-                if (r == rows - 1 && c - 1 >= 0 && c + 1 < cols && clues[r * cols + (c - 1)] == 1 && clues[r * cols + (c + 1)] == 1) {
-                    if (!setEdgeState(getHEdgeIndex(r, c - 1), -1)) return false;
-                    if (!setEdgeState(getVEdgeIndex(r, c - 1), -1)) return false;
-                    if (!setEdgeState(getHEdgeIndex(r, c + 1), -1)) return false;
-                    if (!setEdgeState(getVEdgeIndex(r, c + 2), -1)) return false;
-                }
-                if (c == 0 && r - 1 >= 0 && r + 1 < rows && clues[(r - 1) * cols] == 1 && clues[(r + 1) * cols] == 1) {
-                    if (!setEdgeState(getVEdgeIndex(r - 1, 1), -1)) return false;
-                    if (!setEdgeState(getHEdgeIndex(r - 1, 0), -1)) return false;
-                    if (!setEdgeState(getVEdgeIndex(r + 1, 1), -1)) return false;
-                    if (!setEdgeState(getHEdgeIndex(r + 2, 0), -1)) return false;
-                }
-                if (c == cols - 1 && r - 1 >= 0 && r + 1 < rows && clues[(r - 1) * cols + c] == 1 && clues[(r + 1) * cols + c] == 1) {
-                    if (!setEdgeState(getVEdgeIndex(r - 1, c), -1)) return false;
-                    if (!setEdgeState(getHEdgeIndex(r - 1, c), -1)) return false;
-                    if (!setEdgeState(getVEdgeIndex(r + 1, c), -1)) return false;
-                    if (!setEdgeState(getHEdgeIndex(r + 2, c), -1)) return false;
-                }
-            }
-            
-            // Rule 2.2: Generalized Diagonal Chains (3-2...2-3 and 3-2...2-0)
-            if (clue == 3) {
-                int drs[] = {-1, -1, 1, 1};
-                int dcs[] = {-1, 1, -1, 1};
-                for (int i = 0; i < 4; i++) {
-                    int dr = drs[i];
-                    int dc = dcs[i];
-                    int er = r + dr;
-                    int ec = c + dc;
-                    while (er >= 0 && er < rows && ec >= 0 && ec < cols && clues[er * cols + ec] == 2) {
-                        er += dr;
-                        ec += dc;
-                    }
-                    if (er >= 0 && er < rows && ec >= 0 && ec < cols) {
-                        if (clues[er * cols + ec] == 3) {
-                            // 3-2...2-3 Chain: Outer edges of the starting 3 are lines.
-                            int startOuterH = (dr == 1) ? getHEdgeIndex(r, c) : getHEdgeIndex(r + 1, c);
-                            int startOuterV = (dc == 1) ? getVEdgeIndex(r, c) : getVEdgeIndex(r, c + 1);
-                            if (!setEdgeState(startOuterH, 1)) return false;
-                            if (!setEdgeState(startOuterV, 1)) return false;
-                            
-                            // Set external edges at the corner to crosses
-                            int cornerR = (dr == 1) ? r : r + 1;
-                            int cornerC = (dc == 1) ? c : c + 1;
-                            int extV = (dr == 1) ? getVEdgeIndex(r - 1, cornerC) : getVEdgeIndex(r + 1, cornerC);
-                            int extH = (dc == 1) ? getHEdgeIndex(cornerR, c - 1) : getHEdgeIndex(cornerR, c + 1);
-                            if (!setEdgeState(extV, -1)) return false;
-                            if (!setEdgeState(extH, -1)) return false;
-                        } else if (clues[er * cols + ec] == 0) {
-                            // 3-2...2-0 Chain: Edges facing 0 are lines, edges facing 3 are crosses.
-                            // For the 3:
-                            int startInnerH = (dr == 1) ? getHEdgeIndex(r + 1, c) : getHEdgeIndex(r, c);
-                            int startInnerV = (dc == 1) ? getVEdgeIndex(r, c + 1) : getVEdgeIndex(r, c);
-                            if (!setEdgeState(startInnerH, 1)) return false;
-                            if (!setEdgeState(startInnerV, 1)) return false;
-                            
-                            // For the 2s:
-                            int tr = r + dr;
-                            int tc = c + dc;
-                            while (tr != er) {
-                                // Edges facing 0 (inner) -> Lines
-                                int innerH = (dr == 1) ? getHEdgeIndex(tr + 1, tc) : getHEdgeIndex(tr, tc);
-                                int innerV = (dc == 1) ? getVEdgeIndex(tr, tc + 1) : getVEdgeIndex(tr, tc);
-                                if (!setEdgeState(innerH, 1)) return false;
-                                if (!setEdgeState(innerV, 1)) return false;
-                                
-                                // Edges facing 3 (outer) -> Crosses
-                                int outerH = (dr == 1) ? getHEdgeIndex(tr, tc) : getHEdgeIndex(tr + 1, tc);
-                                int outerV = (dc == 1) ? getVEdgeIndex(tr, tc) : getVEdgeIndex(tr, tc + 1);
-                                if (!setEdgeState(outerH, -1)) return false;
-                                if (!setEdgeState(outerV, -1)) return false;
-                                
-                                tr += dr;
-                                tc += dc;
-                            }
-                        }
-                    }
-                }
-                
-                // Rule 2.2b: 3-start Diagonal 2-chain with dual 1-clues (Static initial check)
-                int drs2[] = {-1, -1, 1, 1};
-                int dcs2[] = {1, -1, 1, -1};
-                for (int i = 0; i < 4; i++) {
-                    int dr = drs2[i];
-                    int dc = dcs2[i];
-                    int tr = r + dr;
-                    int tc = c + dc;
-                    while (tr >= 0 && tr < rows && tc >= 0 && tc < cols && clues[tr * cols + tc] == 2) {
-                        if (!checkAndApplyDiagonal1s(tr, tc, dr, dc)) return false;
-                        tr += dr;
-                        tc += dc;
-                    }
-                }
-            }
-            
-            // Rule 2.3: 0-3 Orthogonal Adjacency
-            if (clue == 0) {
-                int dr[] = {-1, 1, 0, 0};
-                int dc[] = {0, 0, -1, 1};
-                for (int dir = 0; dir < 4; dir++) {
-                    int nr = r + dr[dir];
-                    int nc = c + dc[dir];
-                    if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
-                        if (clues[nr * cols + nc] == 3) {
-                            int t3 = getHEdgeIndex(nr, nc);
-                            int r3 = getVEdgeIndex(nr, nc + 1);
-                            int b3 = getHEdgeIndex(nr + 1, nc);
-                            int l3 = getVEdgeIndex(nr, nc);
-                            
-                            if (dir == 0) { // 0's top is 3 (nr = r-1)
-                                if (!setEdgeState(t3, 1)) return false;
-                                if (!setEdgeState(r3, 1)) return false;
-                                if (!setEdgeState(l3, 1)) return false;
-                                if (c > 0) {
-                                    int extL = getHEdgeIndex(r, c - 1);
-                                    if (extL != numEdges && !setEdgeState(extL, 1)) return false;
-                                }
-                                if (c + 1 < cols) {
-                                    int extR = getHEdgeIndex(r, c + 1);
-                                    if (extR != numEdges && !setEdgeState(extR, 1)) return false;
-                                }
-                            } else if (dir == 1) { // 0's bottom is 3 (nr = r+1)
-                                if (!setEdgeState(b3, 1)) return false;
-                                if (!setEdgeState(r3, 1)) return false;
-                                if (!setEdgeState(l3, 1)) return false;
-                                if (c > 0) {
-                                    int extL = getHEdgeIndex(r + 1, c - 1);
-                                    if (extL != numEdges && !setEdgeState(extL, 1)) return false;
-                                }
-                                if (c + 1 < cols) {
-                                    int extR = getHEdgeIndex(r + 1, c + 1);
-                                    if (extR != numEdges && !setEdgeState(extR, 1)) return false;
-                                }
-                            } else if (dir == 2) { // 0's left is 3 (nc = c-1)
-                                if (!setEdgeState(t3, 1)) return false;
-                                if (!setEdgeState(b3, 1)) return false;
-                                if (!setEdgeState(l3, 1)) return false;
-                                if (r > 0) {
-                                    int extT = getVEdgeIndex(r - 1, c);
-                                    if (extT != numEdges && !setEdgeState(extT, 1)) return false;
-                                }
-                                if (r + 1 < rows) {
-                                    int extB = getVEdgeIndex(r + 1, c);
-                                    if (extB != numEdges && !setEdgeState(extB, 1)) return false;
-                                }
-                            } else if (dir == 3) { // 0's right is 3 (nc = c+1)
-                                if (!setEdgeState(t3, 1)) return false;
-                                if (!setEdgeState(b3, 1)) return false;
-                                if (!setEdgeState(r3, 1)) return false;
-                                if (r > 0) {
-                                    int extT = getVEdgeIndex(r - 1, c + 1);
-                                    if (extT != numEdges && !setEdgeState(extT, 1)) return false;
-                                }
-                                if (r + 1 < rows) {
-                                    int extB = getVEdgeIndex(r + 1, c + 1);
-                                    if (extB != numEdges && !setEdgeState(extB, 1)) return false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            
-            // Rule 2.5: Diagonally Adjacent 0-3 and 0-1 Cells
-            if (clue == 0) {
-                // Bottom-Right
-                if (r + 1 < rows && c + 1 < cols) {
-                    int diagClue = clues[(r + 1) * cols + (c + 1)];
-                    if (diagClue == 3 || diagClue == 1) {
-                        int tA = getHEdgeIndex(r + 1, c + 1);
-                        int lA = getVEdgeIndex(r + 1, c + 1);
-                        int state = (diagClue == 3) ? 1 : -1;
-                        if (!setEdgeState(tA, state)) return false;
-                        if (!setEdgeState(lA, state)) return false;
-                    }
-                }
-                // Bottom-Left
-                if (r + 1 < rows && c - 1 >= 0) {
-                    int diagClue = clues[(r + 1) * cols + (c - 1)];
-                    if (diagClue == 3 || diagClue == 1) {
-                        int tB = getHEdgeIndex(r + 1, c - 1);
-                        int rB = getVEdgeIndex(r + 1, c);
-                        int state = (diagClue == 3) ? 1 : -1;
-                        if (!setEdgeState(tB, state)) return false;
-                        if (!setEdgeState(rB, state)) return false;
-                    }
-                }
-                // Top-Right
-                if (r - 1 >= 0 && c + 1 < cols) {
-                    int diagClue = clues[(r - 1) * cols + (c + 1)];
-                    if (diagClue == 3 || diagClue == 1) {
-                        int bC = getHEdgeIndex(r, c + 1);
-                        int lC = getVEdgeIndex(r - 1, c + 1);
-                        int state = (diagClue == 3) ? 1 : -1;
-                        if (!setEdgeState(bC, state)) return false;
-                        if (!setEdgeState(lC, state)) return false;
-                    }
-                }
-                // Top-Left
-                if (r - 1 >= 0 && c - 1 >= 0) {
-                    int diagClue = clues[(r - 1) * cols + (c - 1)];
-                    if (diagClue == 3 || diagClue == 1) {
-                        int bD = getHEdgeIndex(r, c - 1);
-                        int rD = getVEdgeIndex(r - 1, c);
-                        int state = (diagClue == 3) ? 1 : -1;
-                        if (!setEdgeState(bD, state)) return false;
-                        if (!setEdgeState(rD, state)) return false;
-                    }
                 }
             }
         }
     }
-    
-    // Rule 2.6: Clue 3, 1, 2 in Grid Corners
-    // Top-Left
-    int clueCorner = clues[0];
-    if (clueCorner != -1) {
-        if (clueCorner == 3) {
-            if (!setEdgeState(getHEdgeIndex(0, 0), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(0, 0), 1)) return false;
-        } else if (clueCorner == 1) {
-            if (!setEdgeState(getHEdgeIndex(0, 0), -1)) return false;
-            if (!setEdgeState(getVEdgeIndex(0, 0), -1)) return false;
-        } else if (clueCorner == 2) {
-            if (cols > 1 && !setEdgeState(getHEdgeIndex(0, 1), 1)) return false;
-            if (rows > 1 && !setEdgeState(getVEdgeIndex(1, 0), 1)) return false;
+
+    // Seed corner-pair / local propagation for all numbered cells and grid boundary dots
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < cols; c++) {
+            if (clues[r * cols + c] != -1) pushCell(r, c);
         }
     }
-    // Top-Right
-    clueCorner = clues[cols - 1];
-    if (clueCorner != -1) {
-        if (clueCorner == 3) {
-            if (!setEdgeState(getHEdgeIndex(0, cols - 1), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(0, cols), 1)) return false;
-        } else if (clueCorner == 1) {
-            if (!setEdgeState(getHEdgeIndex(0, cols - 1), -1)) return false;
-            if (!setEdgeState(getVEdgeIndex(0, cols), -1)) return false;
-        } else if (clueCorner == 2) {
-            if (cols > 1 && !setEdgeState(getHEdgeIndex(0, cols - 2), 1)) return false;
-            if (rows > 1 && !setEdgeState(getVEdgeIndex(1, cols), 1)) return false;
-        }
-    }
-    // Bottom-Left
-    clueCorner = clues[(rows - 1) * cols];
-    if (clueCorner != -1) {
-        if (clueCorner == 3) {
-            if (!setEdgeState(getHEdgeIndex(rows, 0), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(rows - 1, 0), 1)) return false;
-        } else if (clueCorner == 1) {
-            if (!setEdgeState(getHEdgeIndex(rows, 0), -1)) return false;
-            if (!setEdgeState(getVEdgeIndex(rows - 1, 0), -1)) return false;
-        } else if (clueCorner == 2) {
-            if (cols > 1 && !setEdgeState(getHEdgeIndex(rows, 1), 1)) return false;
-            if (rows > 1 && !setEdgeState(getVEdgeIndex(rows - 2, 0), 1)) return false;
-        }
-    }
-    // Bottom-Right
-    clueCorner = clues[(rows - 1) * cols + cols - 1];
-    if (clueCorner != -1) {
-        if (clueCorner == 3) {
-            if (!setEdgeState(getHEdgeIndex(rows, cols - 1), 1)) return false;
-            if (!setEdgeState(getVEdgeIndex(rows - 1, cols), 1)) return false;
-        } else if (clueCorner == 1) {
-            if (!setEdgeState(getHEdgeIndex(rows, cols - 1), -1)) return false;
-            if (!setEdgeState(getVEdgeIndex(rows - 1, cols), -1)) return false;
-        } else if (clueCorner == 2) {
-            if (cols > 1 && !setEdgeState(getHEdgeIndex(rows, cols - 2), 1)) return false;
-            if (rows > 1 && !setEdgeState(getVEdgeIndex(rows - 2, cols), 1)) return false;
+    for (int r = 0; r <= rows; r++) {
+        for (int c = 0; c <= cols; c++) {
+            if (r == 0 || r == rows || c == 0 || c == cols) pushDot(r, c);
         }
     }
 
@@ -2161,23 +1819,6 @@ bool applyStaticRules_internal() {
     staticRuleEdgesTotal += afterStatic;
 
     extern bool restrictLogicToLocal;
-    // if (!restrictLogicToLocal) {
-    //     double t_lut_start = emscripten_get_now();
-    //     if (!enable_deduction_logging) {
-    //         RECORD_AC3_TIME(161);
-    //         if (!applyLUT()) return false;
-            
-    //         RECORD_AC3_TIME(161);
-    //         if (!applyBoundaryLUTs()) return false;
-    //     }
-    //     perf_lut += emscripten_get_now() - t_lut_start;
-        
-    //     int afterLUT = 0;
-    //     for(int i=0; i<numEdges; i++) if(edgeStates[i] != 0) afterLUT++;
-    //     extern int lutEdgesTotal;
-    //     lutEdgesTotal += (afterLUT - afterStatic);
-    // }
-
     return true;
 }
 
@@ -2187,25 +1828,6 @@ bool applyStaticRules() {
     bool res = applyStaticRules_internal();
     perf_static += emscripten_get_now() - t0;
     return res;
-}
-
-static inline bool areEdgesForcedEqual(int e1, int e2, int dotR, int dotC) {
-    if (edgeStates[e1] != 0 && edgeStates[e2] != 0 && edgeStates[e1] == edgeStates[e2]) return true;
-    int dotEdges[4];
-    int count = getDotEdges(dotR, dotC, dotEdges);
-    int lines = 0, undecidedCount = 0;
-    bool containsE1 = false, containsE2 = false;
-    for (int i = 0; i < count; i++) {
-        int e = dotEdges[i];
-        if (edgeStates[e] == 1) lines++;
-        else if (edgeStates[e] == 0) undecidedCount++;
-        if (e == e1) containsE1 = true;
-        if (e == e2) containsE2 = true;
-    }
-    if (containsE1 && containsE2 && lines == 0 && undecidedCount == 2 && edgeStates[e1] == 0 && edgeStates[e2] == 0) {
-        return true;
-    }
-    return false;
 }
 
 static inline void colorDsuInit(int n) {
@@ -2732,84 +2354,6 @@ static bool applyVirtualPathLogic() {
     return true;
 }
 
-static bool applyAdvanced2Rules() {
-    for (int r = 0; r < rows; r++) {
-        for (int c = 0; c < cols; c++) {
-            if (clues[r * cols + c] == 2) {
-                int eT = getHEdgeIndex(r, c);
-                int eB = getHEdgeIndex(r + 1, c);
-                int eL = getVEdgeIndex(r, c);
-                int eR = getVEdgeIndex(r, c + 1);
-                
-                if (areEdgesForcedEqual(eT, eL, r, c)) {
-                    if (edgeStates[eB] != 0 && edgeStates[eR] == 0) { if (!setEdgeState(eR, edgeStates[eB])) return false; }
-                    else if (edgeStates[eR] != 0 && edgeStates[eB] == 0) { if (!setEdgeState(eB, edgeStates[eR])) return false; }
-                    else if (edgeStates[eB] != 0 && edgeStates[eR] != 0 && edgeStates[eB] != edgeStates[eR]) return false;
-                }
-                if (areEdgesForcedEqual(eT, eR, r, c + 1)) {
-                    if (edgeStates[eB] != 0 && edgeStates[eL] == 0) { if (!setEdgeState(eL, edgeStates[eB])) return false; }
-                    else if (edgeStates[eL] != 0 && edgeStates[eB] == 0) { if (!setEdgeState(eB, edgeStates[eL])) return false; }
-                    else if (edgeStates[eB] != 0 && edgeStates[eL] != 0 && edgeStates[eB] != edgeStates[eL]) return false;
-                }
-                if (areEdgesForcedEqual(eB, eL, r + 1, c)) {
-                    if (edgeStates[eT] != 0 && edgeStates[eR] == 0) { if (!setEdgeState(eR, edgeStates[eT])) return false; }
-                    else if (edgeStates[eR] != 0 && edgeStates[eT] == 0) { if (!setEdgeState(eT, edgeStates[eR])) return false; }
-                    else if (edgeStates[eT] != 0 && edgeStates[eR] != 0 && edgeStates[eT] != edgeStates[eR]) return false;
-                }
-                if (areEdgesForcedEqual(eB, eR, r + 1, c + 1)) {
-                    if (edgeStates[eT] != 0 && edgeStates[eL] == 0) { if (!setEdgeState(eL, edgeStates[eT])) return false; }
-                    else if (edgeStates[eL] != 0 && edgeStates[eT] == 0) { if (!setEdgeState(eT, edgeStates[eL])) return false; }
-                    else if (edgeStates[eT] != 0 && edgeStates[eL] != 0 && edgeStates[eT] != edgeStates[eL]) return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-static inline bool deductParityPair(int e1, int e2, int e3, int e4) {
-    int8_t s1 = (e1 == -1) ? -1 : edgeStates[e1];
-    int8_t s2 = (e2 == -1) ? -1 : edgeStates[e2];
-    int8_t s3 = (e3 == -1) ? -1 : edgeStates[e3];
-    int8_t s4 = (e4 == -1) ? -1 : edgeStates[e4];
-    
-    int undecidedCount = 0;
-    if (s1 == 0) undecidedCount++;
-    if (s2 == 0) undecidedCount++;
-    if (s3 == 0) undecidedCount++;
-    if (s4 == 0) undecidedCount++;
-    
-    if (undecidedCount == 1) {
-        int v1 = (s1 == 1) ? 1 : 0;
-        int v2 = (s2 == 1) ? 1 : 0;
-        int v3 = (s3 == 1) ? 1 : 0;
-        int v4 = (s4 == 1) ? 1 : 0;
-        
-        if (s1 == 0) {
-            int target = (v3 + v4 - v2 + 2) % 2;
-            if (!setEdgeState(e1, target == 1 ? 1 : -1)) return false;
-        } else if (s2 == 0) {
-            int target = (v3 + v4 - v1 + 2) % 2;
-            if (!setEdgeState(e2, target == 1 ? 1 : -1)) return false;
-        } else if (s3 == 0) {
-            int target = (v1 + v2 - v4 + 2) % 2;
-            if (!setEdgeState(e3, target == 1 ? 1 : -1)) return false;
-        } else if (s4 == 0) {
-            int target = (v1 + v2 - v3 + 2) % 2;
-            if (!setEdgeState(e4, target == 1 ? 1 : -1)) return false;
-        }
-    } else if (undecidedCount == 0) {
-        int v1 = (s1 == 1) ? 1 : 0;
-        int v2 = (s2 == 1) ? 1 : 0;
-        int v3 = (s3 == 1) ? 1 : 0;
-        int v4 = (s4 == 1) ? 1 : 0;
-        if ((v1 + v2) % 2 != (v3 + v4) % 2) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static inline bool deductCutParity(const int* cutEdges, int cutSize) {
     int undecidedCount = 0;
     int undecidedIdx = -1;
@@ -2898,394 +2442,6 @@ static bool deductJordanCurveParity() {
             if (!deductCutParity(cutEdges, count)) return false;
         }
     }
-    return true;
-}
-
-static inline bool checkAndApplyDiagonal1s(int curr_r, int curr_c, int dr, int dc) {
-    if (dr == -1 && dc == 1) { // Up-Right (requires BOTH North and East to be 1)
-        if (curr_r - 1 >= 0 && getClue(curr_r - 1, curr_c) == 1 &&
-            curr_c + 1 < cols && getClue(curr_r, curr_c + 1) == 1) {
-            int h1 = getHEdgeIndex(curr_r - 1, curr_c);
-            int v1 = getVEdgeIndex(curr_r - 1, curr_c);
-            int v2 = getVEdgeIndex(curr_r, curr_c + 2);
-            int h2 = getHEdgeIndex(curr_r + 1, curr_c + 1);
-            if (h1 != numEdges && !setEdgeState(h1, -1)) return false;
-            if (v1 != numEdges && !setEdgeState(v1, -1)) return false;
-            if (v2 != numEdges && !setEdgeState(v2, -1)) return false;
-            if (h2 != numEdges && !setEdgeState(h2, -1)) return false;
-        }
-    } else if (dr == 1 && dc == 1) { // Down-Right (requires BOTH South and East to be 1)
-        if (curr_r + 1 < rows && getClue(curr_r + 1, curr_c) == 1 &&
-            curr_c + 1 < cols && getClue(curr_r, curr_c + 1) == 1) {
-            int h1 = getHEdgeIndex(curr_r + 2, curr_c);
-            int v1 = getVEdgeIndex(curr_r + 1, curr_c);
-            int v2 = getVEdgeIndex(curr_r, curr_c + 2);
-            int h2 = getHEdgeIndex(curr_r, curr_c + 1);
-            if (h1 != numEdges && !setEdgeState(h1, -1)) return false;
-            if (v1 != numEdges && !setEdgeState(v1, -1)) return false;
-            if (v2 != numEdges && !setEdgeState(v2, -1)) return false;
-            if (h2 != numEdges && !setEdgeState(h2, -1)) return false;
-        }
-    } else if (dr == -1 && dc == -1) { // Up-Left (requires BOTH North and West to be 1)
-        if (curr_r - 1 >= 0 && getClue(curr_r - 1, curr_c) == 1 &&
-            curr_c - 1 >= 0 && getClue(curr_r, curr_c - 1) == 1) {
-            int h1 = getHEdgeIndex(curr_r - 1, curr_c);
-            int v1 = getVEdgeIndex(curr_r - 1, curr_c + 1);
-            int v2 = getVEdgeIndex(curr_r, curr_c - 1);
-            int h2 = getHEdgeIndex(curr_r + 1, curr_c - 1);
-            if (h1 != numEdges && !setEdgeState(h1, -1)) return false;
-            if (v1 != numEdges && !setEdgeState(v1, -1)) return false;
-            if (v2 != numEdges && !setEdgeState(v2, -1)) return false;
-            if (h2 != numEdges && !setEdgeState(h2, -1)) return false;
-        }
-    } else if (dr == 1 && dc == -1) { // Down-Left (requires BOTH South and West to be 1)
-        if (curr_r + 1 < rows && getClue(curr_r + 1, curr_c) == 1 &&
-            curr_c - 1 >= 0 && getClue(curr_r, curr_c - 1) == 1) {
-            int h1 = getHEdgeIndex(curr_r + 2, curr_c);
-            int v1 = getVEdgeIndex(curr_r + 1, curr_c + 1);
-            int v2 = getVEdgeIndex(curr_r, curr_c - 1);
-            int h2 = getHEdgeIndex(curr_r, curr_c - 1);
-            if (h1 != numEdges && !setEdgeState(h1, -1)) return false;
-            if (v1 != numEdges && !setEdgeState(v1, -1)) return false;
-            if (v2 != numEdges && !setEdgeState(v2, -1)) return false;
-            if (h2 != numEdges && !setEdgeState(h2, -1)) return false;
-        }
-    }
-    return true;
-}
-
-static inline bool check121Pattern(int r, int c) {
-    if (getClue(r, c) != 2) return true;
-
-    // 1. Horizontal 1-2-1
-    if (c - 1 >= 0 && c + 1 < cols && getClue(r, c - 1) == 1 && getClue(r, c + 1) == 1) {
-        // Bottom side check
-        int leftB = getVEdgeIndex(r + 1, c);
-        int rightB = getVEdgeIndex(r + 1, c + 1);
-        if (getSafeEdgeState(leftB) == -1 && getSafeEdgeState(rightB) == -1) {
-            int midB = getHEdgeIndex(r + 1, c);
-            int leftT = getHEdgeIndex(r, c - 1);
-            int leftL = getVEdgeIndex(r, c - 1);
-            int rightT = getHEdgeIndex(r, c + 1);
-            int rightR = getVEdgeIndex(r, c + 2);
-
-            if (midB != numEdges && midB != -1 && !setEdgeState(midB, 1)) return false;
-            if (leftT != numEdges && leftT != -1 && !setEdgeState(leftT, -1)) return false;
-            if (leftL != numEdges && leftL != -1 && !setEdgeState(leftL, -1)) return false;
-            if (rightT != numEdges && rightT != -1 && !setEdgeState(rightT, -1)) return false;
-            if (rightR != numEdges && rightR != -1 && !setEdgeState(rightR, -1)) return false;
-        }
-
-        // Top side check
-        int leftT = getVEdgeIndex(r - 1, c);
-        int rightT = getVEdgeIndex(r - 1, c + 1);
-        if (getSafeEdgeState(leftT) == -1 && getSafeEdgeState(rightT) == -1) {
-            int midT = getHEdgeIndex(r, c);
-            int leftB = getHEdgeIndex(r + 1, c - 1);
-            int leftL = getVEdgeIndex(r, c - 1);
-            int rightB = getHEdgeIndex(r + 1, c + 1);
-            int rightR = getVEdgeIndex(r, c + 2);
-
-            if (midT != numEdges && midT != -1 && !setEdgeState(midT, 1)) return false;
-            if (leftB != numEdges && leftB != -1 && !setEdgeState(leftB, -1)) return false;
-            if (leftL != numEdges && leftL != -1 && !setEdgeState(leftL, -1)) return false;
-            if (rightB != numEdges && rightB != -1 && !setEdgeState(rightB, -1)) return false;
-            if (rightR != numEdges && rightR != -1 && !setEdgeState(rightR, -1)) return false;
-        }
-    }
-
-    // 2. Vertical 1-2-1
-    if (r - 1 >= 0 && r + 1 < rows && getClue(r - 1, c) == 1 && getClue(r + 1, c) == 1) {
-        // Left side check
-        int topL = getHEdgeIndex(r, c - 1);
-        int botL = getHEdgeIndex(r + 1, c - 1);
-        if (getSafeEdgeState(topL) == -1 && getSafeEdgeState(botL) == -1) {
-            int midL = getVEdgeIndex(r, c);
-            int topR = getVEdgeIndex(r - 1, c + 1);
-            int topT = getHEdgeIndex(r - 1, c);
-            int botR = getVEdgeIndex(r + 1, c + 1);
-            int botB = getHEdgeIndex(r + 2, c);
-
-            if (midL != numEdges && midL != -1 && !setEdgeState(midL, 1)) return false;
-            if (topR != numEdges && topR != -1 && !setEdgeState(topR, -1)) return false;
-            if (topT != numEdges && topT != -1 && !setEdgeState(topT, -1)) return false;
-            if (botR != numEdges && botR != -1 && !setEdgeState(botR, -1)) return false;
-            if (botB != numEdges && botB != -1 && !setEdgeState(botB, -1)) return false;
-        }
-
-        // Right side check
-        int topR = getHEdgeIndex(r, c + 1);
-        int botR = getHEdgeIndex(r + 1, c + 1);
-        if (getSafeEdgeState(topR) == -1 && getSafeEdgeState(botR) == -1) {
-            int midR = getVEdgeIndex(r, c + 1);
-            int topL = getVEdgeIndex(r - 1, c);
-            int topT = getHEdgeIndex(r - 1, c);
-            int botL = getVEdgeIndex(r + 1, c);
-            int botB = getHEdgeIndex(r + 2, c);
-
-            if (midR != numEdges && midR != -1 && !setEdgeState(midR, 1)) return false;
-            if (topL != numEdges && topL != -1 && !setEdgeState(topL, -1)) return false;
-            if (topT != numEdges && topT != -1 && !setEdgeState(topT, -1)) return false;
-            if (botL != numEdges && botL != -1 && !setEdgeState(botL, -1)) return false;
-            if (botB != numEdges && botB != -1 && !setEdgeState(botB, -1)) return false;
-        }
-    }
-
-    return true;
-}
-
-// LOGICAL DEDUCTION ENGINE - INCREMENTAL PASS (AC-3 local constraint propagation)
-static bool propagateDiagonal2s(int startR, int startC, int dr, int dc) {
-    int curr_r = startR;
-    int curr_c = startC;
-    
-    while (true) {
-        // 1. 手前側の角(XORが到達した角)のエッジを取得する
-        int inEdge1 = numEdges, inEdge2 = numEdges;
-        if (dr == 1 && dc == 1) { // 進行方向が右下 -> 手前は左上
-            inEdge1 = getHEdgeIndex(curr_r, curr_c);
-            inEdge2 = getVEdgeIndex(curr_r, curr_c);
-        } else if (dr == -1 && dc == -1) { // 左上へ -> 手前は右下
-            inEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-            inEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-        } else if (dr == -1 && dc == 1) { // 右上へ -> 手前は左下
-            inEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-            inEdge2 = getVEdgeIndex(curr_r, curr_c);
-        } else if (dr == 1 && dc == -1) { // 左下へ -> 手前は右上
-            inEdge1 = getHEdgeIndex(curr_r, curr_c);
-            inEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-        }
-        
-        // 2. XOR制約の伝搬 (到達した角は「1本貫通」状態のはずなので、片方が確定していればもう一方を確定)
-        if (inEdge1 != numEdges && inEdge2 != numEdges) {
-            if (edgeStates[inEdge1] == 1) { if (!setEdgeState(inEdge2, -1)) return false; }
-            if (edgeStates[inEdge1] == -1) { if (!setEdgeState(inEdge2, 1)) return false; }
-            if (edgeStates[inEdge2] == 1) { if (!setEdgeState(inEdge1, -1)) return false; }
-            if (edgeStates[inEdge2] == -1) { if (!setEdgeState(inEdge1, 1)) return false; }
-        } else if (inEdge1 != numEdges && inEdge2 == numEdges) {
-            // 盤面の端で片方のエッジしか存在しない場合、もう一方は必ず線になる
-            if (!setEdgeState(inEdge1, 1)) return false;
-        } else if (inEdge1 == numEdges && inEdge2 != numEdges) {
-            // 盤面の端で片方のエッジしか存在しない場合、もう一方は必ず線になる
-            if (!setEdgeState(inEdge2, 1)) return false;
-        } else {
-            // 完全に盤面外（四隅の外）なら矛盾
-            return false;
-        }
-        
-        if (curr_r < 0 || curr_r >= rows || curr_c < 0 || curr_c >= cols) break;
-        
-        int clue = getClue(curr_r, curr_c);
-        
-        if (clue == 2) {
-            // 2のセルの場合、対角の角もXOR状態となり、次のセルへ伝搬する
-            RECORD_AC3_TIME(137);
-            if (!checkAndApplyDiagonal1s(curr_r, curr_c, dr, dc)) return false;
-
-            int oppEdge1 = numEdges, oppEdge2 = numEdges;
-            if (dr == 1 && dc == 1) { 
-                oppEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-            } else if (dr == -1 && dc == -1) { 
-                oppEdge1 = getHEdgeIndex(curr_r, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c);
-            } else if (dr == -1 && dc == 1) { 
-                oppEdge1 = getHEdgeIndex(curr_r, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-            } else if (dr == 1 && dc == -1) { 
-                oppEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c);
-            }
-
-            if (oppEdge1 != numEdges && oppEdge2 != numEdges) {
-                if (edgeStates[oppEdge1] == 1) { if (!setEdgeState(oppEdge2, -1)) return false; }
-                if (edgeStates[oppEdge1] == -1) { if (!setEdgeState(oppEdge2, 1)) return false; }
-                if (edgeStates[oppEdge2] == 1) { if (!setEdgeState(oppEdge1, -1)) return false; }
-                if (edgeStates[oppEdge2] == -1) { if (!setEdgeState(oppEdge1, 1)) return false; }
-            }
-
-            curr_r += dr;
-            curr_c += dc;
-        } else {
-            // 2以外のセルに到達した場合、伝搬はここで終了。
-            // さらに奥側の角に対する特殊な推論（1や3の場合）を行う。
-            int oppEdge1 = numEdges, oppEdge2 = numEdges;
-            if (dr == 1 && dc == 1) { 
-                oppEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-            } else if (dr == -1 && dc == -1) { 
-                oppEdge1 = getHEdgeIndex(curr_r, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c);
-            } else if (dr == -1 && dc == 1) { 
-                oppEdge1 = getHEdgeIndex(curr_r, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-            } else if (dr == 1 && dc == -1) { 
-                oppEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-                oppEdge2 = getVEdgeIndex(curr_r, curr_c);
-            }
-            
-            if (clue == 0) {
-                return false; // 手前角にXOR(線1本入る)が確定しているのに0セルは矛盾
-            } else if (clue == 1) {
-                if (oppEdge1 != numEdges && !setEdgeState(oppEdge1, -1)) return false;
-                if (oppEdge2 != numEdges && !setEdgeState(oppEdge2, -1)) return false;
-            } else if (clue == 3) {
-                if (oppEdge1 != numEdges && !setEdgeState(oppEdge1, 1)) return false;
-                if (oppEdge2 != numEdges && !setEdgeState(oppEdge2, 1)) return false;
-            }
-            break;
-        }
-    }
-    return true;
-}
-
-// Returns true if assuming cell (r,c) passes 0 lines to dot in direction (dr, dc) causes a contradiction.
-static inline int checkDiagonalChain(int startClue, int r, int c, int dr, int dc) {
-    int curr_r = r + dr;
-    int curr_c = c + dc;
-    while (getClue(curr_r, curr_c) == 2) {
-        curr_r += dr;
-        curr_c += dc;
-    }
-    int clue = getClue(curr_r, curr_c);
-    int result = 0;
-    
-    // Check SLE Contradiction (State B is impossible)
-    if (clue == 0) {
-        result |= 2;
-    }
-    
-    // Check Zero-Line Contradiction (State A is impossible)
-    if (clue == 3) {
-        if (startClue == 3) {
-            result |= 1;
-        }
-    } else if (clue == 1) {
-        int oppEdge1 = -1, oppEdge2 = -1;
-        if (dr == 1 && dc == 1) { 
-            oppEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-            oppEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-        } else if (dr == -1 && dc == -1) { 
-            oppEdge1 = getHEdgeIndex(curr_r, curr_c);
-            oppEdge2 = getVEdgeIndex(curr_r, curr_c);
-        } else if (dr == -1 && dc == 1) { 
-            oppEdge1 = getHEdgeIndex(curr_r, curr_c);
-            oppEdge2 = getVEdgeIndex(curr_r, curr_c + 1);
-        } else if (dr == 1 && dc == -1) { 
-            oppEdge1 = getHEdgeIndex(curr_r + 1, curr_c);
-            oppEdge2 = getVEdgeIndex(curr_r, curr_c);
-        }
-        if (oppEdge1 != -1 && oppEdge2 != -1 && edgeStates[oppEdge1] == -1 && edgeStates[oppEdge2] == -1) {
-            result |= 1;
-        }
-    }
-    
-    return result;
-}
-
-static inline bool checkDotBorderLogic(int r, int c) {
-    int eT = (r > 0) ? getVEdgeIndex(r - 1, c) : -1;
-    int eB = (r < rows) ? getVEdgeIndex(r, c) : -1;
-    int eL = (c > 0) ? getHEdgeIndex(r, c - 1) : -1;
-    int eR = (c < cols) ? getHEdgeIndex(r, c) : -1;
-
-    int stateT = (eT != -1) ? edgeStates[eT] : -1;
-    int stateB = (eB != -1) ? edgeStates[eB] : -1;
-    int stateL = (eL != -1) ? edgeStates[eL] : -1;
-    int stateR = (eR != -1) ? edgeStates[eR] : -1;
-
-    // If Top is CROSS, evaluate Bottom edge (separates Bottom-Left and Bottom-Right cells)
-    if (stateT == -1 && eB != -1) {
-        int clueL = (c > 0 && r < rows) ? clues[r * cols + (c - 1)] : -1;
-        int clueR = (c < cols && r < rows) ? clues[r * cols + c] : -1;
-        if (clueL == 1 && clueR == 1) {
-            if (!setEdgeState(eB, -1)) return false;
-        }
-        if (clueL == 1 && clueR == 3) {
-            if (eR != -1 && !setEdgeState(eR, 1)) return false;
-            int leftEdge = getVEdgeIndex(r, c - 1);
-            int bottomEdge = getHEdgeIndex(r + 1, c - 1);
-            if (leftEdge != -1 && !setEdgeState(leftEdge, -1)) return false;
-            if (bottomEdge != -1 && !setEdgeState(bottomEdge, -1)) return false;
-        }
-        if (clueL == 3 && clueR == 1) {
-            if (eL != -1 && !setEdgeState(eL, 1)) return false;
-            int rightEdge = getVEdgeIndex(r, c + 1);
-            int bottomEdge = getHEdgeIndex(r + 1, c);
-            if (rightEdge != -1 && !setEdgeState(rightEdge, -1)) return false;
-            if (bottomEdge != -1 && !setEdgeState(bottomEdge, -1)) return false;
-        }
-    }
-    
-    // If Bottom is CROSS, evaluate Top edge (separates Top-Left and Top-Right cells)
-    if (stateB == -1 && eT != -1) {
-        int clueL = (c > 0 && r > 0) ? clues[(r - 1) * cols + (c - 1)] : -1;
-        int clueR = (c < cols && r > 0) ? clues[(r - 1) * cols + c] : -1;
-        if (clueL == 1 && clueR == 1) {
-            if (!setEdgeState(eT, -1)) return false;
-        }
-        if (clueL == 1 && clueR == 3) {
-            if (eR != -1 && !setEdgeState(eR, 1)) return false;
-            int leftEdge = getVEdgeIndex(r - 1, c - 1);
-            int topEdge = getHEdgeIndex(r - 1, c - 1);
-            if (leftEdge != -1 && !setEdgeState(leftEdge, -1)) return false;
-            if (topEdge != -1 && !setEdgeState(topEdge, -1)) return false;
-        }
-        if (clueL == 3 && clueR == 1) {
-            if (eL != -1 && !setEdgeState(eL, 1)) return false;
-            int rightEdge = getVEdgeIndex(r - 1, c + 1);
-            int topEdge = getHEdgeIndex(r - 1, c);
-            if (rightEdge != -1 && !setEdgeState(rightEdge, -1)) return false;
-            if (topEdge != -1 && !setEdgeState(topEdge, -1)) return false;
-        }
-    }
-    
-    // If Left is CROSS, evaluate Right edge (separates Top-Right and Bottom-Right cells)
-    if (stateL == -1 && eR != -1) {
-        int clueT = (r > 0 && c < cols) ? clues[(r - 1) * cols + c] : -1;
-        int clueB = (r < rows && c < cols) ? clues[r * cols + c] : -1;
-        if (clueT == 1 && clueB == 1) {
-            if (!setEdgeState(eR, -1)) return false;
-        }
-        if (clueT == 1 && clueB == 3) {
-            if (eB != -1 && !setEdgeState(eB, 1)) return false;
-            int topEdge = getHEdgeIndex(r - 1, c);
-            int rightEdge = getVEdgeIndex(r - 1, c + 1);
-            if (topEdge != -1 && !setEdgeState(topEdge, -1)) return false;
-            if (rightEdge != -1 && !setEdgeState(rightEdge, -1)) return false;
-        }
-        if (clueT == 3 && clueB == 1) {
-            if (eT != -1 && !setEdgeState(eT, 1)) return false;
-            int bottomEdge = getHEdgeIndex(r + 1, c);
-            int rightEdge = getVEdgeIndex(r, c + 1);
-            if (bottomEdge != -1 && !setEdgeState(bottomEdge, -1)) return false;
-            if (rightEdge != -1 && !setEdgeState(rightEdge, -1)) return false;
-        }
-    }
-    
-    // If Right is CROSS, evaluate Left edge (separates Top-Left and Bottom-Left cells)
-    if (stateR == -1 && eL != -1) {
-        int clueT = (r > 0 && c > 0) ? clues[(r - 1) * cols + (c - 1)] : -1;
-        int clueB = (r < rows && c > 0) ? clues[r * cols + (c - 1)] : -1;
-        if (clueT == 1 && clueB == 1) {
-            if (!setEdgeState(eL, -1)) return false;
-        }
-        if (clueT == 1 && clueB == 3) {
-            if (eB != -1 && !setEdgeState(eB, 1)) return false;
-            int topEdge = getHEdgeIndex(r - 1, c - 1);
-            int leftEdge = getVEdgeIndex(r - 1, c - 1);
-            if (topEdge != -1 && !setEdgeState(topEdge, -1)) return false;
-            if (leftEdge != -1 && !setEdgeState(leftEdge, -1)) return false;
-        }
-        if (clueT == 3 && clueB == 1) {
-            if (eT != -1 && !setEdgeState(eT, 1)) return false;
-            int bottomEdge = getHEdgeIndex(r + 1, c - 1);
-            int leftEdge = getVEdgeIndex(r, c - 1);
-            if (bottomEdge != -1 && !setEdgeState(bottomEdge, -1)) return false;
-            if (leftEdge != -1 && !setEdgeState(leftEdge, -1)) return false;
-        }
-    }
-
     return true;
 }
 
@@ -3410,13 +2566,6 @@ static inline bool deductIncremental_internal() {
                 int c = cellIdx % cols;
                 int clue = clues[cellIdx];
                 if (clue != -1) {
-                    if (ac3_current_difficulty_limit >= DIFF_MEDIUM) {
-                        RECORD_AC3_TIME(121);
-                        if (!check23OppositeEdgeLogic(r, c)) AC3_RETURN_FALSE;
-                        if (!check23CornerLogic(r, c)) AC3_RETURN_FALSE;
-                        if (!check22CornerLogic(r, c)) AC3_RETURN_FALSE;
-                    }
-                    
                     int cellEdges[4];
                     getCellEdges(r, c, cellEdges);
                     
@@ -3450,488 +2599,14 @@ static inline bool deductIncremental_internal() {
                             }
                         }
                     }
-                    
-                    if (clue == 3 && ac3_current_difficulty_limit >= DIFF_HARD) {
-                        RECORD_AC3_TIME(131);
-                        int eT = cellEdges[0];
-                        int eR = cellEdges[1];
-                        int eB = cellEdges[2];
-                        int eL = cellEdges[3];
-                        // Early SLE for Clue 3
-                        if (edgeStates[eT] == 1 && edgeStates[eL] == 1) { if (!propagateDiagonal2s(r + 1, c + 1, 1, 1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eT] == 1 && edgeStates[eR] == 1) { if (!propagateDiagonal2s(r + 1, c - 1, 1, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] == 1 && edgeStates[eL] == 1) { if (!propagateDiagonal2s(r - 1, c + 1, -1, 1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] == 1 && edgeStates[eR] == 1) { if (!propagateDiagonal2s(r - 1, c - 1, -1, -1)) AC3_RETURN_FALSE; }
-                        
-                        int status;
-                        // Down-Right dot is eB, eR. Opposite is eT, eL.
-                        status = checkDiagonalChain(clue, r, c, 1, 1);
-                        if (status & 1) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                        // Down-Left dot is eB, eL. Opposite is eT, eR.
-                        status = checkDiagonalChain(clue, r, c, 1, -1);
-                        if (status & 1) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
-                        // Up-Right dot is eT, eR. Opposite is eB, eL.
-                        status = checkDiagonalChain(clue, r, c, -1, 1);
-                        if (status & 1) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                        // Up-Left dot is eT, eL. Opposite is eB, eR.
-                        status = checkDiagonalChain(clue, r, c, -1, -1);
-                        if (status & 1) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
 
-                    } else if (clue == 1 && ac3_current_difficulty_limit >= DIFF_MEDIUM) {
-                        RECORD_AC3_TIME(122);
-                        int eT = cellEdges[0];
-                        int eR = cellEdges[1];
-                        int eB = cellEdges[2];
-                        int eL = cellEdges[3];
-                        
-                        // 1 Corner Outside Crosses: if both external edges at a corner
-                        // are × (or boundary/out-of-bounds), both internal edges must be ×.
-                        // Reason: if both internal edges were lines, clue 1 would be violated (2 lines).
-                        // If only one were a line, the corner dot would have degree 1 (dead end).
-                        {
-                            // TL corner: external edges = V(r-1,c) up, H(r,c-1) left
-                            int extTL1 = getVEdgeIndex(r - 1, c);
-                            int extTL2 = getHEdgeIndex(r, c - 1);
-                            if (edgeStates[extTL1] == -1 && edgeStates[extTL2] == -1) {
-                                if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE;
-                                if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE;
-                            }
-                            // TR corner: external edges = V(r-1,c+1) up, H(r,c+1) right
-                            int extTR1 = getVEdgeIndex(r - 1, c + 1);
-                            int extTR2 = getHEdgeIndex(r, c + 1);
-                            if (edgeStates[extTR1] == -1 && edgeStates[extTR2] == -1) {
-                                if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE;
-                                if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE;
-                            }
-                            // BL corner: external edges = V(r+1,c) down, H(r+1,c-1) left
-                            int extBL1 = getVEdgeIndex(r + 1, c);
-                            int extBL2 = getHEdgeIndex(r + 1, c - 1);
-                            if (edgeStates[extBL1] == -1 && edgeStates[extBL2] == -1) {
-                                if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE;
-                                if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE;
-                            }
-                            // BR corner: external edges = V(r+1,c+1) down, H(r+1,c+1) right
-                            int extBR1 = getVEdgeIndex(r + 1, c + 1);
-                            int extBR2 = getHEdgeIndex(r + 1, c + 1);
-                            if (edgeStates[extBR1] == -1 && edgeStates[extBR2] == -1) {
-                                if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE;
-                                if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE;
-                            }
-                        }
-                        
-                        // Early SLE for Clue 1
-                        if (edgeStates[eT] == -1 && edgeStates[eL] == -1) { if (!propagateDiagonal2s(r + 1, c + 1, 1, 1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eT] == -1 && edgeStates[eR] == -1) { if (!propagateDiagonal2s(r + 1, c - 1, 1, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] == -1 && edgeStates[eL] == -1) { if (!propagateDiagonal2s(r - 1, c + 1, -1, 1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] == -1 && edgeStates[eR] == -1) { if (!propagateDiagonal2s(r - 1, c - 1, -1, -1)) AC3_RETURN_FALSE; }
-                        
-                        int status;
-                        // Down-Right dot is eB, eR. Opposite is eT, eL.
-                        status = checkDiagonalChain(clue, r, c, 1, 1);
-                        if (status & 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        // Down-Left dot is eB, eL. Opposite is eT, eR.
-                        status = checkDiagonalChain(clue, r, c, 1, -1);
-                        if (status & 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                        // Up-Right dot is eT, eR. Opposite is eB, eL.
-                        status = checkDiagonalChain(clue, r, c, -1, 1);
-                        if (status & 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        // Up-Left dot is eT, eL. Opposite is eB, eR.
-                        status = checkDiagonalChain(clue, r, c, -1, -1);
-                        if (status & 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        if (status & 2) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-
-                    } else if (clue == 2) {
-                        int eT = cellEdges[0];
-                        int eR = cellEdges[1];
-                        int eB = cellEdges[2];
-                        int eL = cellEdges[3];
-                        
-                        if (ac3_current_difficulty_limit >= DIFF_MEDIUM) {
-                            int stT = edgeStates[eT];
-                            int stR = edgeStates[eR];
-                            int stB = edgeStates[eB];
-                            int stL = edgeStates[eL];
-                            // General 2-cell XOR Propagation
-                            // Check internal edges
-                            if (stT != 0 && stL != 0 && stT != stL) { // Top-Left is XOR
-                                RECORD_AC3_TIME(125);
-                                if (stB == 1) { if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                                if (stB == -1) { if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                                if (stR == 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; }
-                                if (stR == -1) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; }
-                            }
-                            if (stB != 0 && stR != 0 && stB != stR) { // Bottom-Right is XOR
-                                RECORD_AC3_TIME(125);
-                                if (stT == 1) { if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                                if (stT == -1) { if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
-                                if (stL == 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; }
-                                if (stL == -1) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; }
-                            }
-                            if (stT != 0 && stR != 0 && stT != stR) { // Top-Right is XOR
-                                RECORD_AC3_TIME(125);
-                                if (stB == 1) { if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                                if (stB == -1) { if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
-                                if (stL == 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; }
-                                if (stL == -1) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; }
-                            }
-                            if (stB != 0 && stL != 0 && stB != stL) { // Bottom-Left is XOR
-                                RECORD_AC3_TIME(125);
-                                if (stT == 1) { if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                                if (stT == -1) { if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                                if (stR == 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; }
-                                if (stR == -1) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; }
-                            }
-
-                            // Check outside edges (incoming line to a corner of 2)
-                            int outT_L = getHEdgeIndex(r, c - 1);
-                            int outL_T = getVEdgeIndex(r - 1, c);
-                            int stT_L = (outT_L == numEdges) ? -1 : edgeStates[outT_L];
-                            int stL_T = (outL_T == numEdges) ? -1 : edgeStates[outL_T];
-                            if (stT_L != 0 && stL_T != 0 && stT_L != stL_T) {
-                                RECORD_AC3_TIME(125);
-                                if (!propagateDiagonal2s(r, c, 1, 1)) AC3_RETURN_FALSE;
-                            }
-                            int outT_R = getHEdgeIndex(r, c + 1);
-                            int outR_T = getVEdgeIndex(r - 1, c + 1);
-                            int stT_R = (outT_R == numEdges) ? -1 : edgeStates[outT_R];
-                            int stR_T = (outR_T == numEdges) ? -1 : edgeStates[outR_T];
-                            if (stT_R != 0 && stR_T != 0 && stT_R != stR_T) {
-                                RECORD_AC3_TIME(125);
-                                if (!propagateDiagonal2s(r, c, 1, -1)) AC3_RETURN_FALSE;
-                            }
-                            int outB_L = getHEdgeIndex(r + 1, c - 1);
-                            int outL_B = getVEdgeIndex(r + 1, c);
-                            int stB_L = (outB_L == numEdges) ? -1 : edgeStates[outB_L];
-                            int stL_B = (outL_B == numEdges) ? -1 : edgeStates[outL_B];
-                            if (stB_L != 0 && stL_B != 0 && stB_L != stL_B) {
-                                RECORD_AC3_TIME(125);
-                                if (!propagateDiagonal2s(r, c, -1, 1)) AC3_RETURN_FALSE;
-                            }
-                            int outB_R = getHEdgeIndex(r + 1, c + 1);
-                            int outR_B = getVEdgeIndex(r + 1, c + 1);
-                            int stB_R = (outB_R == numEdges) ? -1 : edgeStates[outB_R];
-                            int stR_B = (outR_B == numEdges) ? -1 : edgeStates[outR_B];
-                            if (stB_R != 0 && stR_B != 0 && stB_R != stR_B) {
-                                RECORD_AC3_TIME(125);
-                                if (!propagateDiagonal2s(r, c, -1, -1)) AC3_RETURN_FALSE;
-                            }
-                        }
-
-                        if (ac3_current_difficulty_limit >= DIFF_HARD) {
-                            RECORD_AC3_TIME(136);
-                            // Early SLE for Clue 2 (User's observation)
-                        // Top-Left Dot Outside Edges: H(r, c-1) and V(r-1, c)
-                        int outT_L = getHEdgeIndex(r, c - 1);
-                        int outL_T = getVEdgeIndex(r - 1, c);
-                        if (outT_L != -1 && outL_T != -1 && edgeStates[outT_L] != 0 && edgeStates[outT_L] == edgeStates[outL_T]) {
-                            if (!propagateDiagonal2s(r - 1, c + 1, -1, 1)) AC3_RETURN_FALSE; // Up-Right
-                            if (!propagateDiagonal2s(r + 1, c - 1, 1, -1)) AC3_RETURN_FALSE; // Down-Left
-                        }
-                        // Top-Right Dot Outside Edges: H(r, c+1) and V(r-1, c+1)
-                        int outT_R = getHEdgeIndex(r, c + 1);
-                        int outR_T = getVEdgeIndex(r - 1, c + 1);
-                        if (outT_R != -1 && outR_T != -1 && edgeStates[outT_R] != 0 && edgeStates[outT_R] == edgeStates[outR_T]) {
-                            if (!propagateDiagonal2s(r - 1, c - 1, -1, -1)) AC3_RETURN_FALSE; // Up-Left
-                            if (!propagateDiagonal2s(r + 1, c + 1, 1, 1)) AC3_RETURN_FALSE;   // Down-Right
-                        }
-                        // Bottom-Left Dot Outside Edges: H(r+1, c-1) and V(r+1, c)
-                        int outB_L = getHEdgeIndex(r + 1, c - 1);
-                        int outL_B = getVEdgeIndex(r + 1, c);
-                        if (outB_L != -1 && outL_B != -1 && edgeStates[outB_L] != 0 && edgeStates[outB_L] == edgeStates[outL_B]) {
-                            if (!propagateDiagonal2s(r - 1, c - 1, -1, -1)) AC3_RETURN_FALSE; // Up-Left
-                            if (!propagateDiagonal2s(r + 1, c + 1, 1, 1)) AC3_RETURN_FALSE;   // Down-Right
-                        }
-                        // Bottom-Right Dot Outside Edges: H(r+1, c+1) and V(r+1, c+1)
-                        int outB_R = getHEdgeIndex(r + 1, c + 1);
-                        int outR_B = getVEdgeIndex(r + 1, c + 1);
-                        if (outB_R != -1 && outR_B != -1 && edgeStates[outB_R] != 0 && edgeStates[outB_R] == edgeStates[outR_B]) {
-                            if (!propagateDiagonal2s(r - 1, c + 1, -1, 1)) AC3_RETURN_FALSE; // Up-Right
-                            if (!propagateDiagonal2s(r + 1, c - 1, 1, -1)) AC3_RETURN_FALSE; // Down-Left
-                        }
-                    }
-                    
                     if (ac3_current_difficulty_limit >= DIFF_EASY) {
-                            // "2の対角両端に進入する線がある場合、もう片方の外側エッジは×になる"
-                            int outT_L = getHEdgeIndex(r, c - 1);
-                            int outL_T = getVEdgeIndex(r - 1, c);
-                            int outB_R = getHEdgeIndex(r + 1, c + 1);
-                            int outR_B = getVEdgeIndex(r + 1, c + 1);
-                            
-                            if ((edgeStates[outT_L] == 1 || edgeStates[outL_T] == 1) &&
-                                (edgeStates[outB_R] == 1 || edgeStates[outR_B] == 1)) {
-                                
-                                int prev_rule_id = ac3_current_rule_id;
-RECORD_AC3_TIME(115);
-                                ac3_current_rule_id = 115;
-                                
-                                if (edgeStates[outT_L] == 1) { if (!setEdgeState(outL_T, -1)) AC3_RETURN_FALSE; }
-                                if (edgeStates[outL_T] == 1) { if (!setEdgeState(outT_L, -1)) AC3_RETURN_FALSE; }
-                                if (edgeStates[outB_R] == 1) { if (!setEdgeState(outR_B, -1)) AC3_RETURN_FALSE; }
-                                if (edgeStates[outR_B] == 1) { if (!setEdgeState(outB_R, -1)) AC3_RETURN_FALSE; }
-                                
-                                ac3_current_rule_id = prev_rule_id;
-                                RECORD_AC3_TIME(prev_rule_id);
-                            }
-                            
-                            int outT_R = getHEdgeIndex(r, c + 1);
-                            int outR_T = getVEdgeIndex(r - 1, c + 1);
-                            int outB_L = getHEdgeIndex(r + 1, c - 1);
-                            int outL_B = getVEdgeIndex(r + 1, c);
-                            
-                            if ((edgeStates[outT_R] == 1 || edgeStates[outR_T] == 1) &&
-                                (edgeStates[outB_L] == 1 || edgeStates[outL_B] == 1)) {
-                                
-                                int prev_rule_id = ac3_current_rule_id;
-RECORD_AC3_TIME(115);
-                                ac3_current_rule_id = 115;
-                                
-                                if (edgeStates[outT_R] == 1) { if (!setEdgeState(outR_T, -1)) AC3_RETURN_FALSE; }
-                                if (edgeStates[outR_T] == 1) { if (!setEdgeState(outT_R, -1)) AC3_RETURN_FALSE; }
-                                if (edgeStates[outB_L] == 1) { if (!setEdgeState(outL_B, -1)) AC3_RETURN_FALSE; }
-                                if (edgeStates[outL_B] == 1) { if (!setEdgeState(outB_L, -1)) AC3_RETURN_FALSE; }
-                                
-                                ac3_current_rule_id = prev_rule_id;
-                                RECORD_AC3_TIME(prev_rule_id);
-                            }
-                        }
-                    }
-                    
-                    // Universal SLE Propagation
-                    if (ac3_current_difficulty_limit >= DIFF_MEDIUM) {
-                        RECORD_AC3_TIME(124);
-                        // If any corner has exactly 1 line and 1 cross, it shoots an SLE diagonally.
-                    int eT = cellEdges[0];
-                    int eR = cellEdges[1];
-                    int eB = cellEdges[2];
-                    int eL = cellEdges[3];
-                    if (edgeStates[eT] != 0 && edgeStates[eL] != 0 && edgeStates[eT] != edgeStates[eL]) {
-                        if (!propagateDiagonal2s(r - 1, c - 1, -1, -1)) AC3_RETURN_FALSE;
-                        if (clue == 2 && (edgeStates[eB] == 0 || edgeStates[eR] == 0)) {
-                            if (!propagateDiagonal2s(r + 1, c + 1, 1, 1)) AC3_RETURN_FALSE;
-                        }
-                    }
-                    if (edgeStates[eT] != 0 && edgeStates[eR] != 0 && edgeStates[eT] != edgeStates[eR]) {
-                        if (!propagateDiagonal2s(r - 1, c + 1, -1, 1)) AC3_RETURN_FALSE;
-                        if (clue == 2 && (edgeStates[eB] == 0 || edgeStates[eL] == 0)) {
-                            if (!propagateDiagonal2s(r + 1, c - 1, 1, -1)) AC3_RETURN_FALSE;
-                        }
-                    }
-                    if (edgeStates[eB] != 0 && edgeStates[eL] != 0 && edgeStates[eB] != edgeStates[eL]) {
-                        if (!propagateDiagonal2s(r + 1, c - 1, 1, -1)) AC3_RETURN_FALSE;
-                        if (clue == 2 && (edgeStates[eT] == 0 || edgeStates[eR] == 0)) {
-                            if (!propagateDiagonal2s(r - 1, c + 1, -1, 1)) AC3_RETURN_FALSE;
-                        }
-                    }
-                    if (edgeStates[eB] != 0 && edgeStates[eR] != 0 && edgeStates[eB] != edgeStates[eR]) {
-                        if (!propagateDiagonal2s(r + 1, c + 1, 1, 1)) AC3_RETURN_FALSE;
-                        if (clue == 2 && (edgeStates[eT] == 0 || edgeStates[eL] == 0)) {
-                            if (!propagateDiagonal2s(r - 1, c - 1, -1, -1)) AC3_RETURN_FALSE;
-                        }
-                    }
-                    }
-                    if (clue == 2) {
-                        if (ac3_current_difficulty_limit >= DIFF_HARD) {
-                            RECORD_AC3_TIME(140);
-                            int eT = cellEdges[0];
-                            int eR = cellEdges[1];
-                            int eB = cellEdges[2];
-                            int eL = cellEdges[3];
-                            // Check Top-Left diagonal for a 3
-                            if (r > 0 && c > 0 && clues[(r-1)*cols + (c-1)] == 3) {
-                                int outB_R = getHEdgeIndex(r+1, c+1);
-                                int outR_B = getVEdgeIndex(r+1, c+1);
-                                if (edgeStates[eB] == -1 || edgeStates[eR] == -1 || edgeStates[outB_R] == 1 || edgeStates[outR_B] == 1) {
-                                    if (edgeStates[eB] == -1) { if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[eR] == -1) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outB_R] == 1) { if (!setEdgeState(outR_B, -1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outR_B] == 1) { if (!setEdgeState(outB_R, -1)) AC3_RETURN_FALSE; }
-                                    if (!setEdgeState(getHEdgeIndex(r-1, c-1), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r-1, c-1), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-                            // Check Top-Right diagonal for a 3
-                            if (r > 0 && c < cols - 1 && clues[(r-1)*cols + (c+1)] == 3) {
-                                int outB_L = getHEdgeIndex(r+1, c-1);
-                                int outL_B = getVEdgeIndex(r+1, c);
-                                if (edgeStates[eB] == -1 || edgeStates[eL] == -1 || edgeStates[outB_L] == 1 || edgeStates[outL_B] == 1) {
-                                    if (edgeStates[eB] == -1) { if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[eL] == -1) { if (!setEdgeState(eB, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outB_L] == 1) { if (!setEdgeState(outL_B, -1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outL_B] == 1) { if (!setEdgeState(outB_L, -1)) AC3_RETURN_FALSE; }
-                                    if (!setEdgeState(getHEdgeIndex(r-1, c+1), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r-1, c+2), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-                            // Check Bottom-Left diagonal for a 3
-                            if (r < rows - 1 && c > 0 && clues[(r+1)*cols + (c-1)] == 3) {
-                                int outT_R = getHEdgeIndex(r, c+1);
-                                int outR_T = getVEdgeIndex(r-1, c+1);
-                                if (edgeStates[eT] == -1 || edgeStates[eR] == -1 || edgeStates[outT_R] == 1 || edgeStates[outR_T] == 1) {
-                                    if (edgeStates[eT] == -1) { if (!setEdgeState(eR, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[eR] == -1) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outT_R] == 1) { if (!setEdgeState(outR_T, -1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outR_T] == 1) { if (!setEdgeState(outT_R, -1)) AC3_RETURN_FALSE; }
-                                    if (!setEdgeState(getHEdgeIndex(r+2, c-1), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r+1, c-1), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-                            // Check Bottom-Right diagonal for a 3
-                            if (r < rows - 1 && c < cols - 1 && clues[(r+1)*cols + (c+1)] == 3) {
-                                int outT_L = getHEdgeIndex(r, c-1);
-                                int outL_T = getVEdgeIndex(r-1, c);
-                                if (edgeStates[eT] == -1 || edgeStates[eL] == -1 || edgeStates[outT_L] == 1 || edgeStates[outL_T] == 1) {
-                                    if (edgeStates[eT] == -1) { if (!setEdgeState(eL, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[eL] == -1) { if (!setEdgeState(eT, 1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outT_L] == 1) { if (!setEdgeState(outL_T, -1)) AC3_RETURN_FALSE; }
-                                    if (edgeStates[outL_T] == 1) { if (!setEdgeState(outT_L, -1)) AC3_RETURN_FALSE; }
-                                    if (!setEdgeState(getHEdgeIndex(r+2, c+1), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r+1, c+2), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-                        }
-
-                        if (ac3_current_difficulty_limit >= DIFF_HARD) {
-                            RECORD_AC3_TIME(137);
-                            // "2-chain to 1 or 3 with an external cross" deduction rule
-                            
-                            // Top-Left Dot Outside Edges: H(r, c-1) and V(r-1, c)
-                            int outT_L = getHEdgeIndex(r, c - 1);
-                            int outL_T = getVEdgeIndex(r - 1, c);
-                            int stT_L = (outT_L == numEdges) ? -1 : edgeStates[outT_L];
-                            int stL_T = (outL_T == numEdges) ? -1 : edgeStates[outL_T];
-                            if (stT_L == -1 && stL_T == -1) {
-                                int curr_r = r + 1, curr_c = c + 1;
-                                while (getClue(curr_r, curr_c) == 2) { curr_r++; curr_c++; }
-                                int endClue = getClue(curr_r, curr_c);
-                                if (endClue == 1) {
-                                    if (!setEdgeState(getHEdgeIndex(curr_r, curr_c), -1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(curr_r, curr_c), -1)) AC3_RETURN_FALSE;
-                                } else if (endClue == 3) {
-                                    if (!setEdgeState(getHEdgeIndex(r, c), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r, c), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-                            
-                            // Top-Right Dot Outside Edges: H(r, c+1) and V(r-1, c+1)
-                            int outT_R = getHEdgeIndex(r, c + 1);
-                            int outR_T = getVEdgeIndex(r - 1, c + 1);
-                            int stT_R = (outT_R == numEdges) ? -1 : edgeStates[outT_R];
-                            int stR_T = (outR_T == numEdges) ? -1 : edgeStates[outR_T];
-                            if (stT_R == -1 && stR_T == -1) {
-                                int curr_r = r + 1, curr_c = c - 1;
-                                while (getClue(curr_r, curr_c) == 2) { curr_r++; curr_c--; }
-                                int endClue = getClue(curr_r, curr_c);
-                                if (endClue == 1) {
-                                    if (!setEdgeState(getHEdgeIndex(curr_r, curr_c), -1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(curr_r, curr_c + 1), -1)) AC3_RETURN_FALSE;
-                                } else if (endClue == 3) {
-                                    if (!setEdgeState(getHEdgeIndex(r, c), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r, c + 1), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-                            
-                            // Bottom-Left Dot Outside Edges: H(r+1, c-1) and V(r+1, c)
-                            int outB_L = getHEdgeIndex(r + 1, c - 1);
-                            int outL_B = getVEdgeIndex(r + 1, c);
-                            int stB_L = (outB_L == numEdges) ? -1 : edgeStates[outB_L];
-                            int stL_B = (outL_B == numEdges) ? -1 : edgeStates[outL_B];
-                            if (stB_L == -1 && stL_B == -1) {
-                                int curr_r = r - 1, curr_c = c + 1;
-                                while (getClue(curr_r, curr_c) == 2) { curr_r--; curr_c++; }
-                                int endClue = getClue(curr_r, curr_c);
-                                if (endClue == 1) {
-                                    if (!setEdgeState(getHEdgeIndex(curr_r + 1, curr_c), -1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(curr_r, curr_c), -1)) AC3_RETURN_FALSE;
-                                } else if (endClue == 3) {
-                                    if (!setEdgeState(getHEdgeIndex(r + 1, c), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r, c), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-                            
-                            // Bottom-Right Dot Outside Edges: H(r+1, c+1) and V(r+1, c+1)
-                            int outB_R = getHEdgeIndex(r + 1, c + 1);
-                            int outR_B = getVEdgeIndex(r + 1, c + 1);
-                            int stB_R = (outB_R == numEdges) ? -1 : edgeStates[outB_R];
-                            int stR_B = (outR_B == numEdges) ? -1 : edgeStates[outR_B];
-                            if (stB_R == -1 && stR_B == -1) {
-                                int curr_r = r - 1, curr_c = c - 1;
-                                while (getClue(curr_r, curr_c) == 2) { curr_r--; curr_c--; }
-                                int endClue = getClue(curr_r, curr_c);
-                                if (endClue == 1) {
-                                    if (!setEdgeState(getHEdgeIndex(curr_r + 1, curr_c), -1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(curr_r, curr_c + 1), -1)) AC3_RETURN_FALSE;
-                                } else if (endClue == 3) {
-                                    if (!setEdgeState(getHEdgeIndex(r + 1, c), 1)) AC3_RETURN_FALSE;
-                                    if (!setEdgeState(getVEdgeIndex(r, c + 1), 1)) AC3_RETURN_FALSE;
-                                }
-                            }
-
-                            RECORD_AC3_TIME(139);
-                            // Rule: Diagonal 2 with Opposite External Lines
-                            // Diagonal pair 1: TL (r, c) & BR of the end of the diagonal chain
-                            if (getClue(r - 1, c - 1) != 2) {
-                                int end_r = r, end_c = c;
-                                while (getClue(end_r + 1, end_c + 1) == 2) { end_r++; end_c++; }
-                                
-                                int outTL_H = (c > 0) ? getHEdgeIndex(r, c - 1) : -1;
-                                int outTL_V = (r > 0) ? getVEdgeIndex(r - 1, c) : -1;
-                                int outBR_H2 = (end_c < cols - 1) ? getHEdgeIndex(end_r + 1, end_c + 1) : -1;
-                                int outBR_V2 = (end_r < rows - 1) ? getVEdgeIndex(end_r + 1, end_c + 1) : -1;
-
-                                bool tlHasLine = (outTL_H != -1 && edgeStates[outTL_H] == 1) || (outTL_V != -1 && edgeStates[outTL_V] == 1);
-                                bool brHasLine = (outBR_H2 != -1 && edgeStates[outBR_H2] == 1) || (outBR_V2 != -1 && edgeStates[outBR_V2] == 1);
-
-                                if (tlHasLine && brHasLine) {
-                                    if (outTL_V != -1 && edgeStates[outTL_V] == 1) {
-                                        if (outTL_H != -1) { if (!setEdgeState(outTL_H, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                    if (outTL_H != -1 && edgeStates[outTL_H] == 1) {
-                                        if (outTL_V != -1) { if (!setEdgeState(outTL_V, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                    if (outBR_V2 != -1 && edgeStates[outBR_V2] == 1) {
-                                        if (outBR_H2 != -1) { if (!setEdgeState(outBR_H2, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                    if (outBR_H2 != -1 && edgeStates[outBR_H2] == 1) {
-                                        if (outBR_V2 != -1) { if (!setEdgeState(outBR_V2, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                }
-                            }
-
-                            // Diagonal pair 2: TR (r, c+1) & BL of the end of the diagonal chain
-                            if (getClue(r - 1, c + 1) != 2) {
-                                int end_r = r, end_c = c;
-                                while (getClue(end_r + 1, end_c - 1) == 2) { end_r++; end_c--; }
-                                
-                                int outTR_H = (c < cols - 1) ? getHEdgeIndex(r, c + 1) : -1;
-                                int outTR_V = (r > 0) ? getVEdgeIndex(r - 1, c + 1) : -1;
-                                int outBL_H = (end_c > 0) ? getHEdgeIndex(end_r + 1, end_c - 1) : -1;
-                                int outBL_V = (end_r < rows - 1) ? getVEdgeIndex(end_r + 1, end_c) : -1;
-
-                                bool trHasLine = (outTR_H != -1 && edgeStates[outTR_H] == 1) || (outTR_V != -1 && edgeStates[outTR_V] == 1);
-                                bool blHasLine = (outBL_H != -1 && edgeStates[outBL_H] == 1) || (outBL_V != -1 && edgeStates[outBL_V] == 1);
-
-                                if (trHasLine && blHasLine) {
-                                    if (outTR_V != -1 && edgeStates[outTR_V] == 1) {
-                                        if (outTR_H != -1) { if (!setEdgeState(outTR_H, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                    if (outTR_H != -1 && edgeStates[outTR_H] == 1) {
-                                        if (outTR_V != -1) { if (!setEdgeState(outTR_V, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                    if (outBL_V != -1 && edgeStates[outBL_V] == 1) {
-                                        if (outBL_H != -1) { if (!setEdgeState(outBL_H, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                    if (outBL_H != -1 && edgeStates[outBL_H] == 1) {
-                                        if (outBL_V != -1) { if (!setEdgeState(outBL_V, -1)) AC3_RETURN_FALSE; }
-                                    }
-                                }
-                            }
+                        int maxHop = (ac3_current_difficulty_limit == DIFF_EASY) ? 2 :
+                                     (ac3_current_difficulty_limit == DIFF_MEDIUM ? 4 : 255);
+                        int cpRule = (maxHop == 2) ? 111 : (maxHop == 4 ? 121 : 131);
+                        if (IS_RULE_ENABLED(cpRule)) {
+                            RECORD_AC3_TIME(cpRule);
+                            if (!cpProcessCell(r, c, clue, maxHop, cpRule)) AC3_RETURN_FALSE;
                         }
                     }
                 }
@@ -3946,19 +2621,6 @@ RECORD_AC3_TIME(115);
                 dbgCell = -1;
                 int r = dotIdx / (cols + 1);
                 int c = dotIdx % (cols + 1);
-                
-                // --- NEW GENERALIZED 1-1 / 1-3 DOT BORDER LOGIC ---
-                int prev_rule_id = ac3_current_rule_id;
-                RECORD_AC3_TIME(138);
-                ac3_current_rule_id = 138;
-                
-                bool res = checkDotBorderLogic(r, c);
-                
-                ac3_current_rule_id = prev_rule_id;
-                RECORD_AC3_TIME(prev_rule_id);
-                
-                if (!res) AC3_RETURN_FALSE;
-                // --------------------------------------------------
 
                 int dotEdges[4];
                 int dotEdgesCount = getDotEdges(r, c, dotEdges);
@@ -3977,7 +2639,7 @@ RECORD_AC3_TIME(115);
                     else if (edgeStates[edgeIdx] == -1) crosses++;
                     else {
                         // --- PREMATURE LOOP PREVENTION (OPTIMIZED CORRIDOR METHOD) ---
-                        if (ac3_current_difficulty_limit >= DIFF_EASY) {
+                        if (!restrictLogicToLocal && ac3_current_difficulty_limit >= DIFF_GLOBAL_2) {
                             int dotA, dotB;
                             int rA, cA, rB, cB;
                             if (edgeIdx < numH) {
@@ -4113,51 +2775,6 @@ RECORD_AC3_TIME(115);
                         if (!setEdgeState(undecided[0], -1)) {
                             AC3_RETURN_FALSE;
                         }
-                    } else if (lines == 0 && undecidedCount == 2) {
-                        // Rule A: Generalized Corner Heuristic
-                        if (ac3_current_difficulty_limit >= DIFF_MEDIUM) {
-                            int prev_rule_id = ac3_current_rule_id;
-                            RECORD_AC3_TIME(126);
-                            
-                            int e1 = undecided[0];
-                            int e2 = undecided[1];
-                            bool e1IsH = (e1 < numH);
-                            bool e2IsH = (e2 < numH);
-                            if (e1IsH != e2IsH) {
-                                int hEdge = e1IsH ? e1 : e2;
-                                int vEdge = e1IsH ? e2 : e1;
-                                int hr = hEdge / cols;
-                                int hc = hEdge % cols;
-                                int vr = (vEdge - numH) / (cols + 1);
-                                int vc = (vEdge - numH) % (cols + 1);
-                                
-                                int cr = -1, cc = -1;
-                                if (hc == c && vr == r) {
-                                    cr = r; cc = c;
-                                } else if (hc == c - 1 && vr == r) {
-                                    cr = r; cc = c - 1;
-                                } else if (hc == c && vr == r - 1) {
-                                    cr = r - 1; cc = c;
-                                } else if (hc == c - 1 && vr == r - 1) {
-                                    cr = r - 1; cc = c - 1;
-                                }
-                                
-                                if (cr >= 0 && cr < rows && cc >= 0 && cc < cols) {
-                                    int cellIdx = cr * cols + cc;
-                                    int clue = clues[cellIdx];
-                                    if (clue == 3) {
-                                        if (!setEdgeState(e1, 1)) AC3_RETURN_FALSE;
-                                        if (!setEdgeState(e2, 1)) AC3_RETURN_FALSE;
-                                    } else if (clue == 1) {
-                                        if (!setEdgeState(e1, -1)) AC3_RETURN_FALSE;
-                                        if (!setEdgeState(e2, -1)) AC3_RETURN_FALSE;
-                                    }
-                                }
-                            }
-                            
-                            ac3_current_rule_id = prev_rule_id;
-                            RECORD_AC3_TIME(prev_rule_id);
-                        }
                     }
                 } else {
                     if (lines != 0 && lines != 2) {
@@ -4165,165 +2782,14 @@ RECORD_AC3_TIME(115);
                     }
                 }
 
-                // (No special corner dot rules needed here, left to cell logic)
-                // 3. Advanced Rule: Line entering a 3 corner
-                int eL = getHEdgeIndex(r, c - 1);
-                int eR = getHEdgeIndex(r, c);
-                int eT = getVEdgeIndex(r - 1, c);
-                int eB = getVEdgeIndex(r, c);
-                
-                if (ac3_current_difficulty_limit >= DIFF_HARD) {
-                    RECORD_AC3_TIME(134);
-                
-                // Bottom-Right cell (cr=r, cc=c)
-                if (getClue(r, c) == 3) {
-                    if ((edgeStates[eL] == 1) || (edgeStates[eT] == 1)) {
-                        if (edgeStates[eL] != 1) { if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eT] != 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; }
-                        if (!setEdgeState(getHEdgeIndex(r + 1, c), 1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r, c + 1), 1)) AC3_RETURN_FALSE;
+                if (ac3_current_difficulty_limit >= DIFF_EASY) {
+                    int maxHop = (ac3_current_difficulty_limit == DIFF_EASY) ? 2 :
+                                 (ac3_current_difficulty_limit == DIFF_MEDIUM ? 4 : 255);
+                    int cpRule = (maxHop == 2) ? 111 : (maxHop == 4 ? 121 : 131);
+                    if (IS_RULE_ENABLED(cpRule)) {
+                        RECORD_AC3_TIME(cpRule);
+                        if (!cpProcessDot(r, c, maxHop, cpRule)) AC3_RETURN_FALSE;
                     }
-                }
-                // Bottom-Left cell (cr=r, cc=c-1)
-                if (getClue(r, c - 1) == 3) {
-                    if ((edgeStates[eR] == 1) || (edgeStates[eT] == 1)) {
-                        if (edgeStates[eR] != 1) { if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eT] != 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; }
-                        if (!setEdgeState(getHEdgeIndex(r + 1, c - 1), 1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r, c - 1), 1)) AC3_RETURN_FALSE;
-                    }
-                }
-                // Top-Right cell (cr=r-1, cc=c)
-                if (getClue(r - 1, c) == 3) {
-                    if ((edgeStates[eL] == 1) || (edgeStates[eB] == 1)) {
-                        if (edgeStates[eL] != 1) { if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] != 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; }
-                        if (!setEdgeState(getHEdgeIndex(r - 1, c), 1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r - 1, c + 1), 1)) AC3_RETURN_FALSE;
-                    }
-                }
-                // Top-Left cell (cr=r-1, cc=c-1)
-                if (getClue(r - 1, c - 1) == 3) {
-                    if ((edgeStates[eR] == 1) || (edgeStates[eB] == 1)) {
-                        if (edgeStates[eR] != 1) { if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] != 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; }
-                        if (!setEdgeState(getHEdgeIndex(r - 1, c - 1), 1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r - 1, c - 1), 1)) AC3_RETURN_FALSE;
-                    }
-                }
-                }
-                
-                // 4. Generalized Rule: Line entering a 2 corner with opposite known
-                if (ac3_current_difficulty_limit >= DIFF_HARD) {
-                    RECORD_AC3_TIME(133);
-                    // Bottom-Right cell (cr=r, cc=c)
-                if (getClue(r, c) == 2) {
-                    bool entered = (edgeStates[eL] == 1 && edgeStates[eT] == -1) || (edgeStates[eL] == -1 && edgeStates[eT] == 1);
-                    bool entering_possible = (edgeStates[eL] == 1 && edgeStates[eT] == 0) || (edgeStates[eL] == 0 && edgeStates[eT] == 1);
-                    int oppB = getHEdgeIndex(r + 1, c);
-                    int oppR = getVEdgeIndex(r, c + 1);
-                    if (entering_possible && (edgeStates[oppB] == -1 || edgeStates[oppR] == -1)) {
-                        if (edgeStates[eL] != 1) { if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eT] != 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; }
-                        entered = true;
-                    }
-                    if (entered) {
-                        if (edgeStates[oppB] == -1) { if (!setEdgeState(oppR, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppB] == 1) { if (!setEdgeState(oppR, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[oppR] == -1) { if (!setEdgeState(oppB, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppR] == 1) { if (!setEdgeState(oppB, -1)) AC3_RETURN_FALSE; }
-                    }
-                }
-                // Bottom-Left cell (cr=r, cc=c-1)
-                if (getClue(r, c - 1) == 2) {
-                    bool entered = (edgeStates[eR] == 1 && edgeStates[eT] == -1) || (edgeStates[eR] == -1 && edgeStates[eT] == 1);
-                    bool entering_possible = (edgeStates[eR] == 1 && edgeStates[eT] == 0) || (edgeStates[eR] == 0 && edgeStates[eT] == 1);
-                    int oppB = getHEdgeIndex(r + 1, c - 1);
-                    int oppL = getVEdgeIndex(r, c - 1);
-                    if (entering_possible && (edgeStates[oppB] == -1 || edgeStates[oppL] == -1)) {
-                        if (edgeStates[eR] != 1) { if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eT] != 1) { if (!setEdgeState(eT, -1)) AC3_RETURN_FALSE; }
-                        entered = true;
-                    }
-                    if (entered) {
-                        if (edgeStates[oppB] == -1) { if (!setEdgeState(oppL, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppB] == 1) { if (!setEdgeState(oppL, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[oppL] == -1) { if (!setEdgeState(oppB, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppL] == 1) { if (!setEdgeState(oppB, -1)) AC3_RETURN_FALSE; }
-                    }
-                }
-                // Top-Right cell (cr=r-1, cc=c)
-                if (getClue(r - 1, c) == 2) {
-                    bool entered = (edgeStates[eL] == 1 && edgeStates[eB] == -1) || (edgeStates[eL] == -1 && edgeStates[eB] == 1);
-                    bool entering_possible = (edgeStates[eL] == 1 && edgeStates[eB] == 0) || (edgeStates[eL] == 0 && edgeStates[eB] == 1);
-                    int oppT = getHEdgeIndex(r - 1, c);
-                    int oppR = getVEdgeIndex(r - 1, c + 1);
-                    if (entering_possible && (edgeStates[oppT] == -1 || edgeStates[oppR] == -1)) {
-                        if (edgeStates[eL] != 1) { if (!setEdgeState(eL, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] != 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; }
-                        entered = true;
-                    }
-                    if (entered) {
-                        if (edgeStates[oppT] == -1) { if (!setEdgeState(oppR, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppT] == 1) { if (!setEdgeState(oppR, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[oppR] == -1) { if (!setEdgeState(oppT, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppR] == 1) { if (!setEdgeState(oppT, -1)) AC3_RETURN_FALSE; }
-                    }
-                }
-                // Top-Left cell (cr=r-1, cc=c-1)
-                if (getClue(r - 1, c - 1) == 2) {
-                    bool entered = (edgeStates[eR] == 1 && edgeStates[eB] == -1) || (edgeStates[eR] == -1 && edgeStates[eB] == 1);
-                    bool entering_possible = (edgeStates[eR] == 1 && edgeStates[eB] == 0) || (edgeStates[eR] == 0 && edgeStates[eB] == 1);
-                    int oppT = getHEdgeIndex(r - 1, c - 1);
-                    int oppL = getVEdgeIndex(r - 1, c - 1);
-                    if (entering_possible && (edgeStates[oppT] == -1 || edgeStates[oppL] == -1)) {
-                        if (edgeStates[eR] != 1) { if (!setEdgeState(eR, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[eB] != 1) { if (!setEdgeState(eB, -1)) AC3_RETURN_FALSE; }
-                        entered = true;
-                    }
-                    if (entered) {
-                        if (edgeStates[oppT] == -1) { if (!setEdgeState(oppL, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppT] == 1) { if (!setEdgeState(oppL, -1)) AC3_RETURN_FALSE; }
-                        if (edgeStates[oppL] == -1) { if (!setEdgeState(oppT, 1)) AC3_RETURN_FALSE; }
-                        else if (edgeStates[oppL] == 1) { if (!setEdgeState(oppT, -1)) AC3_RETURN_FALSE; }
-                    }
-                }
-                }
-
-                // 5. Generalized Rule: Line entering a 1 corner
-                if (ac3_current_difficulty_limit >= DIFF_HARD) {
-                    RECORD_AC3_TIME(135);
-                    // Bottom-Right cell (cr=r, cc=c)
-                if (getClue(r, c) == 1) {
-                    bool entered = (edgeStates[eL] == 1 && edgeStates[eT] == -1) || (edgeStates[eL] == -1 && edgeStates[eT] == 1);
-                    if (entered) {
-                        if (!setEdgeState(getHEdgeIndex(r + 1, c), -1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r, c + 1), -1)) AC3_RETURN_FALSE;
-                    }
-                }
-                // Bottom-Left cell (cr=r, cc=c-1)
-                if (getClue(r, c - 1) == 1) {
-                    bool entered = (edgeStates[eR] == 1 && edgeStates[eT] == -1) || (edgeStates[eR] == -1 && edgeStates[eT] == 1);
-                    if (entered) {
-                        if (!setEdgeState(getHEdgeIndex(r + 1, c - 1), -1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r, c - 1), -1)) AC3_RETURN_FALSE;
-                    }
-                }
-                // Top-Right cell (cr=r-1, cc=c)
-                if (getClue(r - 1, c) == 1) {
-                    bool entered = (edgeStates[eL] == 1 && edgeStates[eB] == -1) || (edgeStates[eL] == -1 && edgeStates[eB] == 1);
-                    if (entered) {
-                        if (!setEdgeState(getHEdgeIndex(r - 1, c), -1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r - 1, c + 1), -1)) AC3_RETURN_FALSE;
-                    }
-                }
-                if (getClue(r - 1, c - 1) == 1) {
-                    bool entered = (edgeStates[eR] == 1 && edgeStates[eB] == -1) || (edgeStates[eR] == -1 && edgeStates[eB] == 1);
-                    if (entered) {
-                        if (!setEdgeState(getHEdgeIndex(r - 1, c - 1), -1)) AC3_RETURN_FALSE;
-                        if (!setEdgeState(getVEdgeIndex(r - 1, c - 1), -1)) AC3_RETURN_FALSE;
-                    }
-                }
                 }
             }
             
@@ -4354,69 +2820,10 @@ RECORD_AC3_TIME(115);
             }
         }
         
-        if (ac3_current_difficulty_limit == DIFF_MEDIUM || (ac3_current_difficulty_limit > DIFF_MEDIUM && (isDoingLookahead || ac3_progress_flag))) {
+        if (ac3_current_difficulty_limit == DIFF_GLOBAL_2 || (ac3_current_difficulty_limit > DIFF_GLOBAL_2 && (isDoingLookahead || ac3_progress_flag))) {
             if (IS_RULE_ENABLED(143)) {
                 RECORD_AC3_TIME(143);
                 if (!applyVirtualPathLogic()) AC3_RETURN_FALSE;
-            }
-        }
-
-        if (ac3_current_difficulty_limit == DIFF_HARD || (ac3_current_difficulty_limit > DIFF_HARD && (isDoingLookahead || ac3_progress_flag))) {
-            if (IS_RULE_ENABLED(133)) {
-                RECORD_AC3_TIME(133);
-                if (!applyAdvanced2Rules()) AC3_RETURN_FALSE;
-            }
-            
-            if (IS_RULE_ENABLED(132)) {
-                RECORD_AC3_TIME(132);
-                for (int r = 0; r < rows; r++) {
-                    for (int c = 0; c < cols; c++) {
-                    if (clues[r * cols + c] == 2) {
-                        int tl_v = getVEdgeIndex(r - 1, c);
-                        int tl_h = getHEdgeIndex(r, c - 1);
-                        int br_v = getVEdgeIndex(r + 1, c + 1);
-                        int br_h = getHEdgeIndex(r + 1, c + 1);
-                        if (!deductParityPair(tl_v, tl_h, br_v, br_h)) AC3_RETURN_FALSE;
-                        
-                        int tr_v = getVEdgeIndex(r - 1, c + 1);
-                        int tr_h = getHEdgeIndex(r, c + 1);
-                        int bl_v = getVEdgeIndex(r + 1, c);
-                        int bl_h = getHEdgeIndex(r + 1, c - 1);
-                        if (!deductParityPair(tr_v, tr_h, bl_v, bl_h)) AC3_RETURN_FALSE;
-
-                        // Enhanced Corner 2 adjacent outside lines deduction (including out of bounds)
-                        int outV[4] = { tl_v, tr_v, bl_v, br_v };
-                        int outH[4] = { tl_h, tr_h, bl_h, br_h };
-                        int adjMap[4][2] = { {1, 2}, {0, 3}, {0, 3}, {1, 2} };
-
-                        for (int i = 0; i < 4; i++) {
-                            bool cV = (outV[i] < 0 || outV[i] >= numEdges || edgeStates[outV[i]] == -1);
-                            bool cH = (outH[i] < 0 || outH[i] >= numEdges || edgeStates[outH[i]] == -1);
-                            if (cV && cH) {
-                                for (int k = 0; k < 2; k++) {
-                                    int adj = adjMap[i][k];
-                                    int e1 = outV[adj];
-                                    int e2 = outH[adj];
-                                    bool c1 = (e1 < 0 || e1 >= numEdges || edgeStates[e1] == -1);
-                                    bool c2 = (e2 < 0 || e2 >= numEdges || edgeStates[e2] == -1);
-
-                                    if (c1 && e2 >= 0 && e2 < numEdges && edgeStates[e2] == 0) {
-                                        if (!setEdgeState(e2, 1)) AC3_RETURN_FALSE;
-                                    } else if (c2 && e1 >= 0 && e1 < numEdges && edgeStates[e1] == 0) {
-                                        if (!setEdgeState(e1, 1)) AC3_RETURN_FALSE;
-                                    }
-
-                                    if (e1 >= 0 && e1 < numEdges && edgeStates[e1] == 1 && e2 >= 0 && e2 < numEdges && edgeStates[e2] == 0) {
-                                        if (!setEdgeState(e2, -1)) AC3_RETURN_FALSE;
-                                    } else if (e2 >= 0 && e2 < numEdges && edgeStates[e2] == 1 && e1 >= 0 && e1 < numEdges && edgeStates[e1] == 0) {
-                                        if (!setEdgeState(e1, -1)) AC3_RETURN_FALSE;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             }
         }
         
@@ -4957,6 +3364,8 @@ int check_human_solvability() {
         double t_lookahead_start = emscripten_get_now();
         
         if (lookaheadMaxLimit > 0 && IS_RULE_ENABLED(200)) {        
+            static uint8_t backupCornerMasks[MAX_DOTS * 4];
+            static uint8_t backupCornerHops[MAX_DOTS * 4];
             for (int i = 0; i < numEdges; i++) {
             if (edgeStates[i] == 0) {
                 if (!isEdgeConstrained(i)) continue; // Prune unconstrained edges
@@ -4965,6 +3374,8 @@ int check_human_solvability() {
                 int checkpoint = dsuHistoryCount;
                 int8_t backupEdges[MAX_EDGES];
                 memcpy(backupEdges, edgeStates, numEdges);
+                memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
+                memcpy(backupCornerHops, cpCornerHops, numDots * 4);
                 
                 lookaheadConfirmedCount = 0;
                 isDoingLookahead = true;
@@ -4982,6 +3393,8 @@ int check_human_solvability() {
                 
                 dsuRollback(checkpoint);
                 memcpy(edgeStates, backupEdges, numEdges);
+                memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
+                memcpy(cpCornerHops, backupCornerHops, numDots * 4);
                 gf2_initialized = false;
                 gf2_queue_head = 0; gf2_queue_tail = 0;
                 clearStacks();
@@ -5002,6 +3415,8 @@ int check_human_solvability() {
                 // Scenario B: Assume Cross (-1)
                 checkpoint = dsuHistoryCount;
                 memcpy(backupEdges, edgeStates, numEdges);
+                memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
+                memcpy(backupCornerHops, cpCornerHops, numDots * 4);
                 
                 lookaheadConfirmedCount = 0;
                 isDoingLookahead = true;
@@ -5031,6 +3446,8 @@ int check_human_solvability() {
                 
                 dsuRollback(checkpoint);
                 memcpy(edgeStates, backupEdges, numEdges);
+                memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
+                memcpy(cpCornerHops, backupCornerHops, numDots * 4);
                 gf2_initialized = false;
                 gf2_queue_head = 0; gf2_queue_tail = 0;
                 clearStacks();
@@ -5083,6 +3500,8 @@ int apply_lookahead_once() {
 
     int found = 0;
     int constrained_count = 0;
+    static uint8_t backupCornerMasks[MAX_DOTS * 4];
+    static uint8_t backupCornerHops[MAX_DOTS * 4];
     for (int i = 0; i < numEdges; i++) {
         if (edgeStates[i] == 0) {
             if (!isEdgeConstrained(i)) continue;
@@ -5092,6 +3511,8 @@ int apply_lookahead_once() {
             int checkpoint = dsuHistoryCount;
             int8_t backupEdges[MAX_EDGES];
             memcpy(backupEdges, edgeStates, numEdges);
+            memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
+            memcpy(backupCornerHops, cpCornerHops, numDots * 4);
             
             isDoingLookahead = true;
             int oldLimit = lookaheadMaxLimit;
@@ -5102,6 +3523,8 @@ int apply_lookahead_once() {
             
             dsuRollback(checkpoint);
             memcpy(edgeStates, backupEdges, numEdges);
+            memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
+            memcpy(cpCornerHops, backupCornerHops, numDots * 4);
             gf2_initialized = false;
             gf2_queue_head = 0; gf2_queue_tail = 0;
             clearStacks();
@@ -5118,6 +3541,8 @@ int apply_lookahead_once() {
             // Assume Cross (-1)
             checkpoint = dsuHistoryCount;
             memcpy(backupEdges, edgeStates, numEdges);
+            memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
+            memcpy(backupCornerHops, cpCornerHops, numDots * 4);
             
             isDoingLookahead = true;
             oldLimit = lookaheadMaxLimit;
@@ -5128,6 +3553,9 @@ int apply_lookahead_once() {
             
             dsuRollback(checkpoint);
             memcpy(edgeStates, backupEdges, numEdges);
+            memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
+            memcpy(cpCornerHops, backupCornerHops, numDots * 4);
+            gf2_initialized = false;
             gf2_queue_head = 0; gf2_queue_tail = 0;
             clearStacks();
             

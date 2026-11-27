@@ -65,14 +65,6 @@ class LoopCourseGame {
       fileInput.addEventListener('change', (e) => this.handleFileUpload(e));
     }
 
-    // Setup Lab return button listeners to guarantee exact puzzle string transfer
-    document.querySelectorAll('a[href="lab.html"], #btn-modal-lab').forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        e.preventDefault();
-        this.goToLab();
-      });
-    });
-
     // Disable browser context menu on the entire board to allow smooth right-click tool usage
     this.svg.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -688,26 +680,6 @@ class LoopCourseGame {
     }
   }
 
-  goToLab() {
-    const flatClues = [];
-    if (Array.isArray(this.clues)) {
-      for (let r = 0; r < this.rows; r++) {
-        for (let c = 0; c < this.cols; c++) {
-          const val = (this.clues[r] && this.clues[r][c] !== undefined) ? this.clues[r][c] : null;
-          flatClues.push(val === null || val === undefined ? '.' : val);
-        }
-      }
-    }
-    const encoded = this.cols + 'x' + this.rows + '_' + flatClues.join('');
-    localStorage.setItem('lab_custom_puzzle', JSON.stringify({
-      rows: this.rows,
-      cols: this.cols,
-      clues: flatClues.map(c => c === '.' ? -1 : parseInt(c, 10)),
-      time: Date.now()
-    }));
-    window.location.href = 'lab.html?p=' + encoded;
-  }
-
   tryLoadPzprUrl(urlStr) {
     const match = urlStr.match(/slither\/(\d+)\/(\d+)\/([0-9a-z]+)/);
     if (!match) return false;
@@ -856,87 +828,6 @@ class LoopCourseGame {
       } catch (e) {
         console.error("Failed to parse URL query puzzle:", e);
       }
-    }
-
-    // 2. Second priority: localStorage backup
-    const explicitCustom = urlParams.has('play');
-    const stored = localStorage.getItem('lab_custom_puzzle');
-
-    if (!stored && !explicitCustom) return false;
-
-    try {
-      if (!stored) return false;
-      const data = JSON.parse(stored);
-      if (data && data.rows && data.cols && Array.isArray(data.clues)) {
-        const rows = data.rows;
-        const cols = data.cols;
-        const flatClues = data.clues;
-        const hasNumbers = flatClues.some(c => c !== -1 && c !== null && c !== undefined);
-
-        if (!explicitCustom && !hasNumbers) {
-          return false;
-        }
-
-        const clues2D = [];
-        for (let r = 0; r < rows; r++) {
-          const rowArr = [];
-          for (let c = 0; c < cols; c++) {
-            const val = flatClues[r * cols + c];
-            rowArr.push(val === -1 ? null : val);
-          }
-          clues2D.push(rowArr);
-        }
-
-        const selectEl = document.getElementById('select-size');
-        if (selectEl) {
-          const targetVal = cols + 'x' + rows;
-          let hasOpt = false;
-          for (let opt of selectEl.options) {
-            if (opt.value === targetVal) { hasOpt = true; break; }
-          }
-          if (!hasOpt) {
-            const newOpt = document.createElement('option');
-            newOpt.value = targetVal;
-            newOpt.textContent = `カスタム ${cols} x ${rows}`;
-            selectEl.appendChild(newOpt);
-          }
-          selectEl.value = targetVal;
-        }
-
-        const numEdges = (rows + 1) * cols + rows * (cols + 1);
-        let solution = new Int8Array(numEdges);
-
-        let foundCount = 0;
-        if (window.wasmModule && typeof window.wasmModule._solve_puzzle_wasm === 'function') {
-          window.wasmModule._init_grid(rows, cols);
-          const cluesPtr = window.wasmModule._get_clues_ptr();
-          const wasmCluesData = window.wasmModule.HEAP8.subarray(cluesPtr, cluesPtr + rows * cols);
-          for (let r = 0; r < rows; r++) {
-            for (let c = 0; c < cols; c++) {
-              wasmCluesData[r * cols + c] = clues2D[r][c] === null ? -1 : clues2D[r][c];
-            }
-          }
-          foundCount = window.wasmModule._solve_puzzle_wasm(true, 5000000);
-          if (foundCount > 0) {
-            const solPtr = window.wasmModule._get_solution_ptr(0);
-            solution = new Int8Array(window.wasmModule.HEAP8.subarray(solPtr, solPtr + numEdges));
-          }
-        }
-
-        if (foundCount === 0 && window.LoopCourseSolver) {
-          console.log("Falling back to JS solver for solution");
-          const jsSolver = new window.LoopCourseSolver(rows, cols, clues2D);
-          const jsSolutions = jsSolver.solve(true, 100000);
-          if (jsSolutions.length > 0 && jsSolutions[0] !== "timeout") {
-            solution = jsSolutions[0];
-          }
-        }
-
-        this.loadCustomGame(rows, cols, clues2D, solution);
-        return true;
-      }
-    } catch (err) {
-      console.error("Failed to load custom puzzle from storage:", err);
     }
     return false;
   }
@@ -1204,7 +1095,6 @@ class LoopCourseGame {
   }
 
   startNewGame() {
-    localStorage.removeItem('lab_custom_puzzle');
     if (window.history && window.history.replaceState) {
       window.history.replaceState(null, '', window.location.pathname);
     }
@@ -1232,7 +1122,7 @@ class LoopCourseGame {
     try {
       // Instantiate background Worker ONCE (Persistent Worker pattern)
       if (!this.generatorWorker) {
-        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261018_v1`);
+        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261127_v1`);
       }
 
       // Set safety timeout to fallback to main-thread if worker crashes/stalls
