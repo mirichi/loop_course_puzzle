@@ -12,7 +12,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;800&family=Noto+Sans+JP:wght@300;400;700&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20260614_v30">
+  <link rel="stylesheet" href="style.css?v=20261128_v5">
 </head>
 
 <body>
@@ -70,16 +70,16 @@
               <strong>【PCでの操作】</strong><br>
               ・左ドラッグ：線を描画<br>
               ・右ドラッグ：×印を描画<br>
-              ・ホイール回転：拡大・縮小<br>
-              ・中ボタンドラッグ：スクロール移動<br>
+              ・数字クリック：確定できる残りの辺を一括入力（×／線）<br>
+              ・ホイール回転：拡大・縮小 / 中ボタンドラッグ：スクロール<br>
               ・<span class="shortcut-badge">Ctrl + Z</span> 戻す / <span class="shortcut-badge">Ctrl + Y</span> 進む
             </li>
             <li>
               <strong>【スマホでの操作】</strong><br>
-              ・タップ：辺の状態切り替え<br>
+              ・タップ：辺の状態切り替え（空→線→×→空）<br>
               ・長押しスライド：連続描画<br>
-              ・1本指スライド：スクロール移動<br>
-              ・2本指ピンチ：拡大・縮小
+              ・数字タップ：確定できる残りの辺を一括入力（×／線）<br>
+              ・1本指スライド：スクロール移動 / 2本指ピンチ：拡大・縮小
             </li>
           </ul>
         </div>
@@ -192,13 +192,14 @@
         </div>
       </div>
     </div>
+    <div id="app-toast" class="app-toast" role="status" aria-live="polite"></div>
   </div>
 
-  <script src="js/loopcourse.js?v=20261127_v1"></script>
-  <script src="js/solver.js?v=20261127_v1"></script>
-  <script src="js/hint-solver.js?v=20261127_v1"></script>
-  <script src="js/generator.js?v=20261127_v1" defer></script>
-  <script src="js/game.js?v=20261127_v1" defer></script>
+  <script src="js/loopcourse.js?v=20261128_v2"></script>
+  <script src="js/solver.js?v=20261128_v2"></script>
+  <script src="js/hint-solver.js?v=20261128_v2"></script>
+  <script src="js/generator.js?v=20261128_v2" defer></script>
+  <script src="js/game.js?v=20261128_v5" defer></script>
 </body>
 
 </html>

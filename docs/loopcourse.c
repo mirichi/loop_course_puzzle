@@ -3727,15 +3727,258 @@ static bool hasDiagonalCheckerboard(int8_t cells[MAX_ROWS][MAX_COLS]) {
     return false;
 }
 
-static int compareCandidates(const void* a, const void* b) {
-    Candidate* ca = (Candidate*)a;
-    Candidate* cb = (Candidate*)b;
-    if (cb->score > ca->score) return 1;
-    if (cb->score < ca->score) return -1;
-    return 0;
+static inline int vertexCellSum(int vr, int vc) {
+    return getCell(vr - 1, vc - 1, genCells) +
+           getCell(vr - 1, vc,     genCells) +
+           getCell(vr,     vc - 1, genCells) +
+           getCell(vr,     vc,     genCells);
 }
 
-// Growth Loop Generator
+static inline bool hasLoopEdgeFromVertex(int vr, int vc, int dir) {
+    if (dir == 0) return (vr > 0)    && (getCell(vr - 1, vc - 1, genCells) != getCell(vr - 1, vc, genCells));
+    if (dir == 1) return (vr < rows) && (getCell(vr,     vc - 1, genCells) != getCell(vr,     vc, genCells));
+    if (dir == 2) return (vc > 0)    && (getCell(vr - 1, vc - 1, genCells) != getCell(vr,     vc - 1, genCells));
+    return               (vc < cols) && (getCell(vr - 1, vc,     genCells) != getCell(vr,     vc, genCells));
+}
+
+static inline int traceToNextCorner(int vr, int vc, int stepDir, int* outCornerS, int* outSegLen, int* outNextR, int* outNextC) {
+    static const int dR[4] = {-1, 1, 0, 0};
+    static const int dC[4] = {0, 0, -1, 1};
+    static const int opp[4] = {1, 0, 3, 2};
+    int nr = vr + dR[stepDir];
+    int nc = vc + dC[stepDir];
+    int segLen = 1;
+    while (segLen <= 6) {
+        if (nr < 0 || nr > rows || nc < 0 || nc > cols) return -1;
+        int s = vertexCellSum(nr, nc);
+        if (s == 1 || s == 3) {
+            for (int d = 0; d < 4; d++) {
+                if (d != opp[stepDir] && hasLoopEdgeFromVertex(nr, nc, d)) {
+                    *outCornerS = s;
+                    *outSegLen = segLen;
+                    *outNextR = nr;
+                    *outNextC = nc;
+                    return d;
+                }
+            }
+            return -1;
+        }
+        if (s != 2) return -1;
+        nr += dR[stepDir];
+        nc += dC[stepDir];
+        segLen++;
+    }
+    return -1;
+}
+
+static inline void measureCornerRuns(int vr, int vc, int s, int* outStairLen, int* outAltLen) {
+    int dirs[2];
+    int dCount = 0;
+    for (int d = 0; d < 4; d++) {
+        if (hasLoopEdgeFromVertex(vr, vc, d)) {
+            if (dCount < 2) dirs[dCount] = d;
+            dCount++;
+        }
+    }
+    if (dCount != 2) {
+        *outStairLen = 1;
+        *outAltLen = 1;
+        return;
+    }
+
+    int altSide[2] = {0, 0};
+    int stairSide[2] = {0, 0};
+    for (int side = 0; side < 2; side++) {
+        int curR = vr, curC = vc, curDir = dirs[side], curS = s;
+        bool stillStair = true;
+        for (int step = 0; step < 5; step++) {
+            int ns = 0, segLen = 0, nxtR = 0, nxtC = 0;
+            int nxtDir = traceToNextCorner(curR, curC, curDir, &ns, &segLen, &nxtR, &nxtC);
+            if (nxtDir == -1) break;
+            if (ns != (4 - curS)) break;
+            altSide[side]++;
+            if (stillStair && segLen == 1) stairSide[side]++;
+            else stillStair = false;
+            curR = nxtR; curC = nxtC; curDir = nxtDir; curS = ns;
+        }
+    }
+    *outStairLen = 1 + stairSide[0] + stairSide[1];
+    *outAltLen = 1 + altSide[0] + altSide[1];
+}
+
+// Strict O(1) simple-point check preserving single closed loop, no holes, no checkerboard,
+// no 4x4 homogeneous block, area bounds, and non-empty sector coverage.
+static bool canFlipCell(int r, int c, int insideCount, int minInside, int maxInside,
+                        int numSectorsX, int numSectorsY, const int sectorCounts[4][4]) {
+    int cur = genCells[r][c];
+    int nxt = cur ^ 1;
+    if (cur == 0 && insideCount + 1 > maxInside) return false;
+    if (cur == 1 && insideCount - 1 < minInside) return false;
+
+    if (cur == 1) {
+        int sy = (r * numSectorsY) / rows;
+        int sx = (c * numSectorsX) / cols;
+        if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
+            if (sectorCounts[sy][sx] <= 1) return false;
+        }
+    }
+
+    int ring[8] = {
+        getCell(r - 1, c,     genCells), // N
+        getCell(r - 1, c + 1, genCells), // NE
+        getCell(r,     c + 1, genCells), // E
+        getCell(r + 1, c + 1, genCells), // SE
+        getCell(r + 1, c,     genCells), // S
+        getCell(r + 1, c - 1, genCells), // SW
+        getCell(r,     c - 1, genCells), // W
+        getCell(r - 1, c - 1, genCells)  // NW
+    };
+    int orthOnes = ring[0] + ring[2] + ring[4] + ring[6];
+    if (orthOnes == 0 || orthOnes == 4) return false;
+
+    int trans = 0;
+    for (int i = 0; i < 8; i++) {
+        if (ring[i] != ring[(i + 1) & 7]) trans++;
+    }
+    if (trans != 2) return false;
+
+    // Prevent forming any 4x4 homogeneous block (either all 1 or all 0)
+    for (int dy = -3; dy <= 0; dy++) {
+        for (int dx = -3; dx <= 0; dx++) {
+            int brR = r + dy;
+            int brC = c + dx;
+            if (brR < 0 || brR + 3 >= rows || brC < 0 || brC + 3 >= cols) continue;
+            bool blockFull = true;
+            for (int i = 0; i < 4; i++) {
+                for (int j = 0; j < 4; j++) {
+                    if (i == -dy && j == -dx) continue;
+                    if (genCells[brR + i][brC + j] != nxt) {
+                        blockFull = false;
+                        break;
+                    }
+                }
+                if (!blockFull) break;
+            }
+            if (blockFull) return false;
+        }
+    }
+    return true;
+}
+
+static inline int cellEdgeCountFromGen(int r, int c) {
+    int st = genCells[r][c];
+    int e = 0;
+    if (st != getCell(r - 1, c, genCells)) e++;
+    if (st != getCell(r + 1, c, genCells)) e++;
+    if (st != getCell(r, c - 1, genCells)) e++;
+    if (st != getCell(r, c + 1, genCells)) e++;
+    return e;
+}
+
+// Local aesthetic cost around cell (r, c): penalizes staircases, long 1-wide straight tentacles/canyons,
+// large 3x3 blocks, and adjacent 3-clue U-turns.
+static double localLoopCost(int r, int c) {
+    double cost = 0.0;
+
+    // A. Staircase / alternating bend penalty on nearby vertices
+    int vrMin = (r - 2 > 0) ? (r - 2) : 0;
+    int vrMax = (r + 3 < rows) ? (r + 3) : rows;
+    int vcMin = (c - 2 > 0) ? (c - 2) : 0;
+    int vcMax = (c + 3 < cols) ? (c + 3) : cols;
+    for (int vr = vrMin; vr <= vrMax; vr++) {
+        for (int vc = vcMin; vc <= vcMax; vc++) {
+            int s = vertexCellSum(vr, vc);
+            if (s == 1 || s == 3) {
+                int stairLen = 1, altLen = 1;
+                measureCornerRuns(vr, vc, s, &stairLen, &altLen);
+                if (stairLen == 5) cost += 25.0;
+                else if (stairLen >= 6) cost += (double)(stairLen - 4) * (double)(stairLen - 4) * 50.0;
+                if (altLen >= 7) cost += (double)(altLen - 6) * 20.0;
+            }
+        }
+    }
+
+    // B. Thin 1-wide straight corridor penalty (both inside 1 and outside 0)
+    int rrMin = (r - 1 > 0) ? (r - 1) : 0;
+    int rrMax = (r + 1 < rows) ? (r + 1) : (rows - 1);
+    int ccMin = (c - 1 > 0) ? (c - 1) : 0;
+    int ccMax = (c + 1 < cols) ? (c + 1) : (cols - 1);
+
+    int cScanMin = (c - 7 > 0) ? (c - 7) : 0;
+    int cScanMax = (c + 7 < cols) ? (c + 7) : (cols - 1);
+    for (int rr = rrMin; rr <= rrMax; rr++) {
+        for (int val = 0; val <= 1; val++) {
+            int run = 0;
+            for (int cc = cScanMin; cc <= cScanMax; cc++) {
+                if (genCells[rr][cc] == val &&
+                    getCell(rr - 1, cc, genCells) != val &&
+                    getCell(rr + 1, cc, genCells) != val) {
+                    run++;
+                } else {
+                    if (run >= 4) cost += (double)((run - 3) * (run - 3)) * 50.0;
+                    run = 0;
+                }
+            }
+            if (run >= 4) cost += (double)((run - 3) * (run - 3)) * 50.0;
+        }
+    }
+
+    int rScanMin = (r - 7 > 0) ? (r - 7) : 0;
+    int rScanMax = (r + 7 < rows) ? (r + 7) : (rows - 1);
+    for (int cc = ccMin; cc <= ccMax; cc++) {
+        for (int val = 0; val <= 1; val++) {
+            int run = 0;
+            for (int rr = rScanMin; rr <= rScanMax; rr++) {
+                if (genCells[rr][cc] == val &&
+                    getCell(rr, cc - 1, genCells) != val &&
+                    getCell(rr, cc + 1, genCells) != val) {
+                    run++;
+                } else {
+                    if (run >= 4) cost += (double)((run - 3) * (run - 3)) * 50.0;
+                    run = 0;
+                }
+            }
+            if (run >= 4) cost += (double)((run - 3) * (run - 3)) * 50.0;
+        }
+    }
+
+    // C. Light 3x3 homogeneous block penalty (includes 2-deep border empty strips using exterior = 0)
+    for (int dy = -2; dy <= 0; dy++) {
+        for (int dx = -2; dx <= 0; dx++) {
+            int brR = r + dy, brC = c + dx;
+            if (brR < -1 || brR + 2 > rows || brC < -1 || brC + 2 > cols) continue;
+            bool isBorderWin = (brR < 0 || brR + 2 >= rows || brC < 0 || brC + 2 >= cols);
+            int sum = 0;
+            for (int i = 0; i < 3; i++) {
+                for (int j = 0; j < 3; j++) sum += getCell(brR + i, brC + j, genCells);
+            }
+            if (sum == 0) cost += isBorderWin ? 8.0 : 6.0;
+            else if (!isBorderWin && sum == 9) cost += 6.0;
+        }
+    }
+
+    // D. Penalize 3-edge cell clusters (a 3-cell with >= 2 orthogonal neighbor 3-cells)
+    int r3Min = (r - 2 > 0) ? (r - 2) : 0;
+    int r3Max = (r + 2 < rows) ? (r + 2) : (rows - 1);
+    int c3Min = (c - 2 > 0) ? (c - 2) : 0;
+    int c3Max = (c + 2 < cols) ? (c + 2) : (cols - 1);
+    for (int rr = r3Min; rr <= r3Max; rr++) {
+        for (int cc = c3Min; cc <= c3Max; cc++) {
+            if (cellEdgeCountFromGen(rr, cc) == 3) {
+                int adj3 = 0;
+                if (rr > 0 && cellEdgeCountFromGen(rr - 1, cc) == 3) adj3++;
+                if (rr + 1 < rows && cellEdgeCountFromGen(rr + 1, cc) == 3) adj3++;
+                if (cc > 0 && cellEdgeCountFromGen(rr, cc - 1) == 3) adj3++;
+                if (cc + 1 < cols && cellEdgeCountFromGen(rr, cc + 1) == 3) adj3++;
+                if (adj3 >= 2) cost += 20.0;
+            }
+        }
+    }
+
+    return cost;
+}
+
+// Growth Loop Generator (Phase 1: Incremental Frontier Balanced Growth + Phase 2: Topology-Preserving Sculpting)
 static void generateRandomLoop() {
     int numSectorsX = cols >= 24 ? 4 : (cols >= 8 ? 3 : 2);
     int numSectorsY = rows >= 12 ? 4 : (rows >= 8 ? 3 : 2);
@@ -3744,18 +3987,77 @@ static void generateRandomLoop() {
     int attempts = 0;
     int maxAttempts = 40;
     bool success = false;
+    double fillRatioMin = 0.45;
+    double fillRatioMax = 0.58;
+    int dr[] = {-1, 1, 0, 0};
+    int dc[] = {0, 0, -1, 1};
+
+    static int frontierR[MAX_CELLS];
+    static int frontierC[MAX_CELLS];
+    static bool inFrontier[MAX_ROWS][MAX_COLS];
+    static Candidate candidates[MAX_CELLS];
+    static int candFrontierIdx[MAX_CELLS];
+    static uint8_t block3x3Ones[MAX_ROWS + 4][MAX_COLS + 4];
+    static uint8_t block4x4Ones[MAX_ROWS][MAX_COLS];
 
     while (attempts < maxAttempts && !success) {
         attempts++;
         memset(genCells, 0, sizeof(genCells)); // 0 = Outside, 1 = Inside
+        memset(inFrontier, 0, sizeof(inFrontier));
+        memset(block3x3Ones, 0, sizeof(block3x3Ones));
+        memset(block4x4Ones, 0, sizeof(block4x4Ones));
+
+        int sectorCounts[4][4];
+        memset(sectorCounts, 0, sizeof(sectorCounts));
+        int borderSeg[4][4];
+        memset(borderSeg, 0, sizeof(borderSeg));
 
         // Pick a random start cell
         int startR = rand() % rows;
         int startC = rand() % cols;
         genCells[startR][startC] = 1;
+        if (startR <= 1) borderSeg[0][(startC * numSectorsX) / cols]++;
+        if (startR >= rows - 2) borderSeg[1][(startC * numSectorsX) / cols]++;
+        if (startC <= 1) borderSeg[2][(startR * numSectorsY) / rows]++;
+        if (startC >= cols - 2) borderSeg[3][(startR * numSectorsY) / rows]++;
+        for (int dy = -2; dy <= 0; dy++) {
+            for (int dx = -2; dx <= 0; dx++) {
+                block3x3Ones[startR + dy + 2][startC + dx + 2]++;
+            }
+        }
+        {
+            int r0 = (startR - 3 > 0) ? (startR - 3) : 0;
+            int r1 = (startR < rows - 4) ? startR : (rows - 4);
+            int c0 = (startC - 3 > 0) ? (startC - 3) : 0;
+            int c1 = (startC < cols - 4) ? startC : (cols - 4);
+            for (int br = r0; br <= r1; br++) {
+                for (int bc = c0; bc <= c1; bc++) {
+                    block4x4Ones[br][bc]++;
+                }
+            }
+        }
+        {
+            int sy = (startR * numSectorsY) / rows;
+            int sx = (startC * numSectorsX) / cols;
+            if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
+                sectorCounts[sy][sx]++;
+            }
+        }
 
-        double fillRatioMin = 0.60;
-        double fillRatioMax = 0.75;
+        int frontierCount = 0;
+        for (int i = 0; i < 4; i++) {
+            int nr = startR + dr[i];
+            int nc = startC + dc[i];
+            if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
+                inFrontier[nr][nc] = true;
+                frontierR[frontierCount] = nr;
+                frontierC[frontierCount] = nc;
+                frontierCount++;
+            }
+        }
+
+        fillRatioMin = 0.60;
+        fillRatioMax = 0.75;
         if (totalCells <= 36) {
             fillRatioMin = 0.35;
             fillRatioMax = 0.47;
@@ -3766,318 +4068,315 @@ static void generateRandomLoop() {
             fillRatioMin = 0.46;
             fillRatioMax = 0.58;
         } else if (totalCells >= 400) {
-            fillRatioMin = 0.45;
-            fillRatioMax = 0.55;
+            fillRatioMin = 0.44;
+            fillRatioMax = 0.51;
         }
 
         int targetInsideCount = (int)(totalCells * (fillRatioMin + ((double)rand() / RAND_MAX) * (fillRatioMax - fillRatioMin)));
         int insideCount = 1;
 
-        int failedAttempts = 0;
-        int maxFailedAttempts = 300;
-        int dr[] = {-1, 1, 0, 0};
-        int dc[] = {0, 0, -1, 1};
-
-        bool shouldBreakOutside = false;
-
-        while ((insideCount < targetInsideCount || (shouldBreakOutside && count3x3OutsideBlocks(genCells) > 0)) && failedAttempts < maxFailedAttempts) {
-            // Find Candidate cells with weighted score
-            int sumR = 0, sumC = 0;
-            for (int r = 0; r < rows; r++) {
-                for (int c = 0; c < cols; c++) {
-                    if (genCells[r][c] == 1) {
-                        sumR += r;
-                        sumC += c;
-                    }
-                }
-            }
-            double avgR = (double)sumR / insideCount;
-            double avgC = (double)sumC / insideCount;
-
-            // Calculate sector density
-            int sectorCounts[4][4];
-            memset(sectorCounts, 0, sizeof(sectorCounts));
-            for (int r = 0; r < rows; r++) {
-                for (int c = 0; c < cols; c++) {
-                    if (genCells[r][c] == 1) {
-                        int sy = (r * numSectorsY) / rows;
-                        int sx = (c * numSectorsX) / cols;
-                        if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
-                            sectorCounts[sy][sx]++;
-                        }
-                    }
-                }
-            }
-
-            // Build Candidate list
-            static Candidate candidates[MAX_CELLS];
+        while (insideCount < targetInsideCount && frontierCount > 0) {
             int candCount = 0;
+            double totalScore = 0.0;
 
-            for (int r = 0; r < rows; r++) {
-                for (int c = 0; c < cols; c++) {
-                    if (genCells[r][c] == 0) {
-                        int insideNeighbors = 0;
-                        int firstNeighborR = -1;
-                        int firstNeighborC = -1;
+            for (int f = 0; f < frontierCount; f++) {
+                int r = frontierR[f];
+                int c = frontierC[f];
+                if (genCells[r][c] != 0) continue;
 
-                        for (int i = 0; i < 4; i++) {
-                            int nr = r + dr[i];
-                            int nc = c + dc[i];
-                            if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && genCells[nr][nc] == 1) {
-                                insideNeighbors++;
-                                if (firstNeighborR == -1) {
-                                    firstNeighborR = nr;
-                                    firstNeighborC = nc;
-                                }
+                // O(1) simple-point check prevents holes, disconnected components, and checkerboards
+                int ring[8] = {
+                    getCell(r - 1, c,     genCells), // N
+                    getCell(r - 1, c + 1, genCells), // NE
+                    getCell(r,     c + 1, genCells), // E
+                    getCell(r + 1, c + 1, genCells), // SE
+                    getCell(r + 1, c,     genCells), // S
+                    getCell(r + 1, c - 1, genCells), // SW
+                    getCell(r,     c - 1, genCells), // W
+                    getCell(r - 1, c - 1, genCells)  // NW
+                };
+                int orthOnes = ring[0] + ring[2] + ring[4] + ring[6];
+                if (orthOnes == 0 || orthOnes == 4) continue;
+
+                int trans = 0;
+                for (int i = 0; i < 8; i++) {
+                    if (ring[i] != ring[(i + 1) & 7]) trans++;
+                }
+                if (trans != 2) continue;
+
+                // O(1) Inside 4x4 block restriction (only possible if >= 2 orthogonal inside neighbors)
+                if (orthOnes >= 2) {
+                    bool wouldForm4x4Inside = false;
+                    int r0 = (r - 3 > 0) ? (r - 3) : 0;
+                    int r1 = (r < rows - 4) ? r : (rows - 4);
+                    int c0 = (c - 3 > 0) ? (c - 3) : 0;
+                    int c1 = (c < cols - 4) ? c : (cols - 4);
+                    for (int br = r0; br <= r1; br++) {
+                        for (int bc = c0; bc <= c1; bc++) {
+                            if (block4x4Ones[br][bc] == 15) {
+                                wouldForm4x4Inside = true;
+                                break;
                             }
                         }
+                        if (wouldForm4x4Inside) break;
+                    }
+                    if (wouldForm4x4Inside) continue;
+                }
 
-                        // Inside 4x4 block restriction
-                        bool wouldForm4x4Inside = false;
-                        for (int dy = -3; dy <= 0; dy++) {
-                            for (int dx = -3; dx <= 0; dx++) {
-                                int brR = r + dy;
-                                int brC = c + dx;
-                                if (brR < 0 || brR + 3 >= rows || brC < 0 || brC + 3 >= cols) continue;
-                                
-                                bool blockFull = true;
-                                for (int i = 0; i < 4; i++) {
-                                    for (int j = 0; j < 4; j++) {
-                                        if (i == -dy && j == -dx) continue;
-                                        if (genCells[brR + i][brC + j] != 1) {
-                                            blockFull = false;
-                                            break;
-                                        }
-                                    }
-                                    if (!blockFull) break;
-                                }
-                                if (blockFull) {
-                                    wouldForm4x4Inside = true;
-                                    break;
-                                }
-                            }
-                            if (wouldForm4x4Inside) break;
-                        }
+                double neighborScore = (orthOnes == 1) ? 5.0 : ((orthOnes == 2) ? 4.5 : 1.5);
 
-                        // Diagonal checkerboard prevention
-                        bool wouldFormCheckerboard = false;
-                        int diagonalsR[] = {-1, -1, 1, 1};
-                        int diagonalsC[] = {-1, 1, -1, 1};
-                        int adjR1[] = {-1, -1, 1, 1};
-                        int adjC1[] = {0, 0, 0, 0};
-                        int adjR2[] = {0, 0, 0, 0};
-                        int adjC2[] = {-1, 1, -1, 1};
-                        for (int i = 0; i < 4; i++) {
-                            int drDiag = diagonalsR[i];
-                            int dcDiag = diagonalsC[i];
-                            int nrDiag = r + drDiag;
-                            int ncDiag = c + dcDiag;
-                            if (nrDiag >= 0 && nrDiag < rows && ncDiag >= 0 && ncDiag < cols) {
-                                if (genCells[nrDiag][ncDiag] == 1) {
-                                    int ar1 = r + adjR1[i];
-                                    int ac1 = c + adjC1[i];
-                                    int ar2 = r + adjR2[i];
-                                    int ac2 = c + adjC2[i];
-                                    if (genCells[ar1][ac1] == 0 && genCells[ar2][ac2] == 0) {
-                                        wouldFormCheckerboard = true;
-                                        break;
-                                    }
-                                }
+                double bendMultiplier = 1.0;
+                if (orthOnes == 1) {
+                    int firstNeighborR = (ring[0]) ? (r - 1) : ((ring[4]) ? (r + 1) : r);
+                    int firstNeighborC = (ring[6]) ? (c - 1) : ((ring[2]) ? (c + 1) : c);
+
+                    int chainR[5], chainC[5];
+                    chainR[0] = r; chainC[0] = c;
+                    chainR[1] = firstNeighborR; chainC[1] = firstNeighborC;
+                    int chainLen = 2;
+                    int curR = firstNeighborR, curC = firstNeighborC;
+                    int prevR = r, prevC = c;
+                    while (chainLen < 5) {
+                        int nbCount = 0, nextR = -1, nextC = -1;
+                        for (int j = 0; j < 4; j++) {
+                            int nnr = curR + dr[j];
+                            int nnc = curC + dc[j];
+                            if (nnr == prevR && nnc == prevC) continue;
+                            if (nnr >= 0 && nnr < rows && nnc >= 0 && nnc < cols && genCells[nnr][nnc] == 1) {
+                                nbCount++;
+                                nextR = nnr; nextC = nnc;
                             }
                         }
+                        if (nbCount != 1) break;
+                        chainR[chainLen] = nextR;
+                        chainC[chainLen] = nextC;
+                        chainLen++;
+                        prevR = curR; prevC = curC;
+                        curR = nextR; curC = nextC;
+                    }
 
-                        if (insideNeighbors > 0 && insideNeighbors < 4 && !wouldForm4x4Inside && !wouldFormCheckerboard) {
-                            double neighborScore = (insideNeighbors == 1) ? 8.0 : ((insideNeighbors == 2) ? 5.0 : 1.0);
-                            double dist = sqrt(pow(r - avgR, 2) + pow(c - avgC, 2));
-                            double distScore = 1.0 + dist * 0.25;
-
-                            bool isBorder = (r == 0 || r == rows - 1 || c == 0 || c == cols - 1);
-                            double borderPenalty = 1.0;
-                            if (isBorder) {
-                                borderPenalty = (totalCells <= 64) ? 0.35 : 0.65;
+                    if (chainLen >= 3) {
+                        int dR0 = chainR[1] - chainR[0];
+                        int dC0 = chainC[1] - chainC[0];
+                        bool isCollinear = (dR0 == (chainR[2] - chainR[1])) && (dC0 == (chainC[2] - chainC[1]));
+                        if (isCollinear) {
+                            int sLen = 1;
+                            for (int k = 2; k + 1 < chainLen; k++) {
+                                if ((chainR[k] - chainR[k + 1] == dR0) && (chainC[k] - chainC[k + 1] == dC0)) sLen++;
+                                else break;
                             }
-
-                            double bendMultiplier = 1.0;
-                            if (insideNeighbors == 1 && firstNeighborR != -1) {
-                                int secondNeighborsCount = 0;
-                                int secondR = -1, secondC = -1;
-                                for (int j = 0; j < 4; j++) {
-                                    int nnr = firstNeighborR + dr[j];
-                                    int nnc = firstNeighborC + dc[j];
-                                    if (nnr >= 0 && nnr < rows && nnc >= 0 && nnc < cols && genCells[nnr][nnc] == 1) {
-                                        secondR = nnr;
-                                        secondC = nnc;
-                                        secondNeighborsCount++;
-                                    }
-                                }
-
-                                  if (secondNeighborsCount == 1) {
-                                      bool isCollinear = (r == firstNeighborR && firstNeighborR == secondR) || 
-                                                         (c == firstNeighborC && firstNeighborC == secondC);
-                                      bool isBorder = (r == 0 || r == rows - 1 || c == 0 || c == cols - 1);
-                                      if (isCollinear) bendMultiplier = isBorder ? 0.25 : 0.90;
-                                      else bendMultiplier = isBorder ? 2.20 : 1.10;
-                                  }
+                            if (sLen == 1) bendMultiplier = 1.15;
+                            else if (sLen == 2) bendMultiplier = 0.75;
+                            else bendMultiplier = 0.15;
+                        } else {
+                            bool isStaircase = false;
+                            if (chainLen >= 4) {
+                                int step0R = chainR[0] - chainR[1], step0C = chainC[0] - chainC[1];
+                                int step2R = chainR[2] - chainR[3], step2C = chainC[2] - chainC[3];
+                                if (step0R == step2R && step0C == step2C) isStaircase = true;
                             }
-
-                            double sectorBonus = 1.0;
-                            int sy = (r * numSectorsY) / rows;
-                            int sx = (c * numSectorsX) / cols;
-                            if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
-                                if (sectorCounts[sy][sx] == 0) {
-                                    sectorBonus = 6.0; // Draw loop to empty sectors
-                                }
-                            }
-
-                            int brokenOutsideBlocks = 0;
-                            for (int dy = -2; dy <= 0; dy++) {
-                                for (int dx = -2; dx <= 0; dx++) {
-                                    bool isAllOutside = true;
-                                    for (int i = 0; i < 3; i++) {
-                                        for (int j = 0; j < 3; j++) {
-                                            int nr = r + dy + i;
-                                            int nc = c + dx + j;
-                                            if (nr == r && nc == c) continue;
-                                            if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && genCells[nr][nc] != 0) {
-                                                isAllOutside = false;
-                                                break;
-                                            }
-                                        }
-                                        if (!isAllOutside) break;
-                                    }
-                                    if (isAllOutside) brokenOutsideBlocks++;
-                                }
-                            }
-
-                            double breakerBonus = 1.0;
-                            if (brokenOutsideBlocks > 0) {
-                                breakerBonus = 1.0 + 8.0 * brokenOutsideBlocks; // Block destroyer bonus
-                            }
-
-                            candidates[candCount].r = r;
-                            candidates[candCount].c = c;
-                            candidates[candCount].score = neighborScore * distScore * borderPenalty * bendMultiplier * sectorBonus * breakerBonus;
-                            candCount++;
+                            bendMultiplier = isStaircase ? 0.35 : 1.05;
                         }
                     }
                 }
+
+                double sectorBonus = 1.0;
+                int sy = (r * numSectorsY) / rows;
+                int sx = (c * numSectorsX) / cols;
+                if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
+                    int sc = sectorCounts[sy][sx];
+                    sectorBonus = (sc == 0) ? 8.0 : (1.0 + 2.5 / (1.0 + sc));
+                }
+
+                int brokenOutsideBlocks = 0;
+                for (int dy = -2; dy <= 0; dy++) {
+                    for (int dx = -2; dx <= 0; dx++) {
+                        if (block3x3Ones[r + dy + 2][c + dx + 2] == 0) {
+                            brokenOutsideBlocks++;
+                        }
+                    }
+                }
+
+                double borderBonus = 1.0;
+                if (r <= 1 && borderSeg[0][(c * numSectorsX) / cols] == 0) borderBonus *= 1.5;
+                if (r >= rows - 2 && borderSeg[1][(c * numSectorsX) / cols] == 0) borderBonus *= 1.5;
+                if (c <= 1 && borderSeg[2][(r * numSectorsY) / rows] == 0) borderBonus *= 1.5;
+                if (c >= cols - 2 && borderSeg[3][(r * numSectorsY) / rows] == 0) borderBonus *= 1.5;
+                if (borderBonus > 1.8) borderBonus = 1.8;
+
+                double breakerBonus = 1.0 + 1.0 * brokenOutsideBlocks;
+                double score = neighborScore * bendMultiplier * sectorBonus * breakerBonus * borderBonus;
+
+                candidates[candCount].r = r;
+                candidates[candCount].c = c;
+                candidates[candCount].score = score;
+                candFrontierIdx[candCount] = f;
+                totalScore += score;
+                candCount++;
             }
 
             if (candCount == 0) break;
 
-            // Sort candidates desc using qsort (much faster than bubble sort)
-            qsort(candidates, candCount, sizeof(Candidate), compareCandidates);
-
-            // Pick randomly from top pool
-            int poolSize = (candCount < 3) ? candCount : 3;
-            int chosenIdx = rand() % poolSize;
-            int cr = candidates[chosenIdx].r;
-            int cc = candidates[chosenIdx].c;
-
-            genCells[cr][cc] = 1;
-
-            // Hole filling BFS (only needed when insideNeighbors > 1, because extending a tip (1 neighbor) cannot enclose a new hole)
-            static int filledR[MAX_CELLS];
-            static int filledC[MAX_CELLS];
-            int filledCount = 0;
-            
-            int chosenInsideNeighbors = 0;
-            for (int i = 0; i < 4; i++) {
-                int nr = cr + dr[i];
-                int nc = cc + dc[i];
-                if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && genCells[nr][nc] == 1) {
-                    chosenInsideNeighbors++;
-                }
-            }
-
-            if (chosenInsideNeighbors > 1) {
-                memset(visitedCells, 0, sizeof(visitedCells));
-                int qTail = 0;
-                for (int r = 0; r < rows; r++) {
-                    for (int c = 0; c < cols; c++) {
-                        if (genCells[r][c] == 0) {
-                            bool isBorder = (r == 0 || r == rows - 1 || c == 0 || c == cols - 1);
-                            if (isBorder) {
-                                queueR[qTail] = r;
-                                queueC[qTail] = c;
-                                qTail++;
-                                visitedCells[r][c] = true;
-                            }
-                        }
-                    }
-                }
-
-                int qHead = 0;
-                while (qHead < qTail) {
-                    int r = queueR[qHead];
-                    int c = queueC[qHead];
-                    qHead++;
-                    for (int i = 0; i < 4; i++) {
-                        int nr = r + dr[i];
-                        int nc = c + dc[i];
-                        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
-                            if (genCells[nr][nc] == 0 && !visitedCells[nr][nc]) {
-                                visitedCells[nr][nc] = true;
-                                queueR[qTail] = nr;
-                                queueC[qTail] = nc;
-                                qTail++;
-                            }
-                        }
-                    }
-                }
-
-                for (int r = 0; r < rows; r++) {
-                    for (int c = 0; c < cols; c++) {
-                        if (genCells[r][c] == 0 && !visitedCells[r][c]) {
-                            genCells[r][c] = 1;
-                            filledR[filledCount] = r;
-                            filledC[filledCount] = c;
-                            filledCount++;
-                        }
-                    }
-                }
-            }
-
-            // Verify 3x3 block check after filling holes
-            bool has4x4Inside = false;
-            for (int r = 0; r < rows - 3; r++) {
-                for (int c = 0; c < cols - 3; c++) {
-                    bool isAllInside = true;
-                    for (int i = 0; i < 4; i++) {
-                        for (int j = 0; j < 4; j++) {
-                            if (genCells[r + i][c + j] != 1) {
-                                isAllInside = false;
-                                break;
-                            }
-                        }
-                        if (!isAllInside) break;
-                    }
-                    if (isAllInside) {
-                        has4x4Inside = true;
+            // Weighted random selection (roulette wheel) across valid frontier candidates
+            int chosenIdx = candCount - 1;
+            if (totalScore > 0.0) {
+                double pick = ((double)rand() / ((double)RAND_MAX + 1.0)) * totalScore;
+                double acc = 0.0;
+                for (int i = 0; i < candCount; i++) {
+                    acc += candidates[i].score;
+                    if (pick <= acc) {
+                        chosenIdx = i;
                         break;
                     }
                 }
-                if (has4x4Inside) break;
+            } else {
+                chosenIdx = rand() % candCount;
             }
 
-            if (!has4x4Inside) {
-                insideCount += 1 + filledCount;
-                failedAttempts = 0;
-            } else {
-                // Revert choices
-                genCells[cr][cc] = 0;
-                for (int f = 0; f < filledCount; f++) {
-                    genCells[filledR[f]][filledC[f]] = 0;
+            int cr = candidates[chosenIdx].r;
+            int cc = candidates[chosenIdx].c;
+            int chosenFIdx = candFrontierIdx[chosenIdx];
+
+            // Remove chosen cell from frontier in O(1)
+            frontierCount--;
+            frontierR[chosenFIdx] = frontierR[frontierCount];
+            frontierC[chosenFIdx] = frontierC[frontierCount];
+
+            genCells[cr][cc] = 1;
+            insideCount++;
+            if (cr <= 1) borderSeg[0][(cc * numSectorsX) / cols]++;
+            if (cr >= rows - 2) borderSeg[1][(cc * numSectorsX) / cols]++;
+            if (cc <= 1) borderSeg[2][(cr * numSectorsY) / rows]++;
+            if (cc >= cols - 2) borderSeg[3][(cr * numSectorsY) / rows]++;
+            for (int dy = -2; dy <= 0; dy++) {
+                for (int dx = -2; dx <= 0; dx++) {
+                    block3x3Ones[cr + dy + 2][cc + dx + 2]++;
                 }
-                failedAttempts++;
             }
+            {
+                int r0 = (cr - 3 > 0) ? (cr - 3) : 0;
+                int r1 = (cr < rows - 4) ? cr : (rows - 4);
+                int c0 = (cc - 3 > 0) ? (cc - 3) : 0;
+                int c1 = (cc < cols - 4) ? cc : (cols - 4);
+                for (int br = r0; br <= r1; br++) {
+                    for (int bc = c0; bc <= c1; bc++) {
+                        block4x4Ones[br][bc]++;
+                    }
+                }
+            }
+            {
+                int sy = (cr * numSectorsY) / rows;
+                int sx = (cc * numSectorsX) / cols;
+                if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
+                    sectorCounts[sy][sx]++;
+                }
+            }
+
+            // Add newly exposed outside neighbors to frontier
+            for (int i = 0; i < 4; i++) {
+                int nr = cr + dr[i];
+                int nc = cc + dc[i];
+                if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && genCells[nr][nc] == 0 && !inFrontier[nr][nc]) {
+                    inFrontier[nr][nc] = true;
+                    frontierR[frontierCount] = nr;
+                    frontierC[frontierCount] = nc;
+                    frontierCount++;
+                }
+            }
+        }
+
+        bool borderBandsOk = true;
+        if (rows >= 10 && cols >= 10) {
+            int sTop = 0, sBot = 0, sLeft = 0, sRight = 0;
+            for (int sx = 0; sx < numSectorsX; sx++) {
+                sTop += borderSeg[0][sx];
+                sBot += borderSeg[1][sx];
+            }
+            for (int sy = 0; sy < numSectorsY; sy++) {
+                sLeft += borderSeg[2][sy];
+                sRight += borderSeg[3][sy];
+            }
+            if (sTop == 0 || sBot == 0 || sLeft == 0 || sRight == 0) borderBandsOk = false;
         }
 
         int minAcceptableInsideCount = (int)(targetInsideCount * 0.9);
         if (insideCount >= minAcceptableInsideCount && 
+            borderBandsOk &&
             checkSectorCoverage(genCells, numSectorsX, numSectorsY) && 
             !hasDiagonalCheckerboard(genCells)) {
             success = true;
+        }
+    }
+
+    // Phase 2: Topology-preserving bidirectional boundary sculpting (0 <-> 1)
+    if (success) {
+        int insideCount = 0;
+        int sectorCounts[4][4];
+        memset(sectorCounts, 0, sizeof(sectorCounts));
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                if (genCells[r][c] == 1) {
+                    insideCount++;
+                    int sy = (r * numSectorsY) / rows;
+                    int sx = (c * numSectorsX) / cols;
+                    if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
+                        sectorCounts[sy][sx]++;
+                    }
+                }
+            }
+        }
+
+        int minInside = (int)(totalCells * (fillRatioMin - 0.03));
+        if (minInside < 4) minInside = 4;
+        if (minInside > insideCount) minInside = insideCount;
+        int maxInside = (int)(totalCells * (fillRatioMax + 0.06));
+        if (maxInside > totalCells - 4) maxInside = totalCells - 4;
+        if (maxInside < insideCount) maxInside = insideCount;
+
+        static int cellOrder[MAX_CELLS];
+        for (int i = 0; i < totalCells; i++) cellOrder[i] = i;
+
+        int numPasses = 8;
+        for (int pass = 0; pass < numPasses; pass++) {
+            for (int i = totalCells - 1; i > 0; i--) {
+                int j = rand() % (i + 1);
+                int tmp = cellOrder[i];
+                cellOrder[i] = cellOrder[j];
+                cellOrder[j] = tmp;
+            }
+
+            int flipsThisPass = 0;
+            for (int k = 0; k < totalCells; k++) {
+                int idx = cellOrder[k];
+                int r = idx / cols;
+                int c = idx % cols;
+
+                if (!canFlipCell(r, c, insideCount, minInside, maxInside, numSectorsX, numSectorsY, sectorCounts)) {
+                    continue;
+                }
+
+                double before = localLoopCost(r, c);
+                int oldVal = genCells[r][c];
+                genCells[r][c] = oldVal ^ 1;
+                double after = localLoopCost(r, c);
+                double delta = after - before;
+
+                if (delta < -1e-6) {
+                    flipsThisPass++;
+                    int sy = (r * numSectorsY) / rows;
+                    int sx = (c * numSectorsX) / cols;
+                    if (oldVal == 0) {
+                        insideCount++;
+                        if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) sectorCounts[sy][sx]++;
+                    } else {
+                        insideCount--;
+                        if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) sectorCounts[sy][sx]--;
+                    }
+                } else {
+                    genCells[r][c] = oldVal;
+                }
+            }
+            if (flipsThisPass == 0) break;
         }
     }
 
@@ -4120,52 +4419,6 @@ static void calculateClues() {
             clues[r * cols + c] = edgeCount;
         }
     }
-}
-
-// Slitherlink Aesthetic Rule: Eliminate adjacent '0' clues
-static void eliminateAdjacentZerosSymmetrically() {
-    bool changed;
-    do {
-        changed = false;
-        int candidates[MAX_CELLS];
-        int candidateCount = 0;
-
-        for (int r = 0; r < rows; r++) {
-            for (int c = 0; c < cols; c++) {
-                if (clues[r * cols + c] != 0) continue;
-                bool hasAdj0 = false;
-                for (int dr = -1; dr <= 1; dr++) {
-                    for (int dc = -1; dc <= 1; dc++) {
-                        if (dr == 0 && dc == 0) continue;
-                        int nr = r + dr;
-                        int nc = c + dc;
-                        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols) {
-                            if (clues[nr * cols + nc] == 0) {
-                                hasAdj0 = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (hasAdj0) break;
-                }
-                if (hasAdj0) {
-                    candidates[candidateCount++] = r * cols + c;
-                }
-            }
-        }
-
-        if (candidateCount > 0) {
-            int pickIdx = candidates[rand() % candidateCount];
-            int pickR = pickIdx / cols;
-            int pickC = pickIdx % cols;
-            int symR = rows - 1 - pickR;
-            int symC = cols - 1 - pickC;
-            
-            clues[pickR * cols + pickC] = -1;
-            clues[symR * cols + symC] = -1;
-            changed = true;
-        }
-    } while (changed);
 }
 
 static int debugTimeoutCount = 0;
@@ -4251,6 +4504,95 @@ static bool checkEpicCriteria(const char* difficulty) {
     return meetsCriteria && solvable;
 }
 
+static inline bool hasAdjZeroCell(int r, int c) {
+    for (int dr = -1; dr <= 1; dr++) {
+        for (int dc = -1; dc <= 1; dc++) {
+            if (dr == 0 && dc == 0) continue;
+            int nr = r + dr;
+            int nc = c + dc;
+            if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && clues[nr * cols + nc] == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Solvability-checked batched symmetric elimination of adjacent '0' clues
+static void eliminateAdjacentZerosSymmetricallyChecked(const char* difficulty) {
+    static bool zeroLocked[MAX_CELLS];
+    static int zeroCands[MAX_CELLS];
+    int totalCells = rows * cols;
+    memset(zeroLocked, 0, totalCells * sizeof(bool));
+
+    int batchSize = 8;
+    int consecutiveOk = 0;
+
+    while (true) {
+        int candCount = 0;
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                int idx = r * cols + c;
+                if (clues[idx] == 0 && !zeroLocked[idx] && hasAdjZeroCell(r, c)) {
+                    zeroCands[candCount++] = idx;
+                }
+            }
+        }
+        if (candCount == 0) break;
+
+        for (int i = candCount - 1; i > 0; i--) {
+            int j = rand() % (i + 1);
+            int tmp = zeroCands[i];
+            zeroCands[i] = zeroCands[j];
+            zeroCands[j] = tmp;
+        }
+
+        int savedA[16], savedB[16];
+        int8_t savedValA[16], savedValB[16];
+        int actualBatch = 0;
+
+        for (int k = 0; k < candCount && actualBatch < batchSize; k++) {
+            int cellA = zeroCands[k];
+            int r = cellA / cols;
+            int c = cellA % cols;
+            if (clues[cellA] != 0 || !hasAdjZeroCell(r, c)) continue;
+
+            int symR = rows - 1 - r;
+            int symC = cols - 1 - c;
+            int cellB = symR * cols + symC;
+
+            savedA[actualBatch] = cellA;
+            savedB[actualBatch] = cellB;
+            savedValA[actualBatch] = clues[cellA];
+            savedValB[actualBatch] = clues[cellB];
+            clues[cellA] = -1;
+            clues[cellB] = -1;
+            actualBatch++;
+        }
+
+        if (actualBatch == 0) break;
+
+        if (checkSolvability(difficulty)) {
+            consecutiveOk++;
+            if (consecutiveOk >= 2 && batchSize < 16) {
+                batchSize *= 2;
+                consecutiveOk = 0;
+            }
+        } else {
+            for (int b = actualBatch - 1; b >= 0; b--) {
+                clues[savedA[b]] = savedValA[b];
+                clues[savedB[b]] = savedValB[b];
+            }
+            consecutiveOk = 0;
+            if (batchSize > 1) {
+                batchSize /= 2;
+            } else {
+                zeroLocked[savedA[0]] = true;
+            }
+        }
+    }
+}
+
 // FULL MINIMIZATION ENGINE IN C (TOP-DOWN & SYMMETRIC)
 static void generate_puzzle_wasm_internal(const char* difficulty) {
     debugTimeoutCount = 0;
@@ -4286,7 +4628,6 @@ static void generate_puzzle_wasm_internal(const char* difficulty) {
         generateRandomLoop();
         clock_t tLoop = clock();
         calculateClues();
-        eliminateAdjacentZerosSymmetrically();
         clock_t tClues = clock();
         
         // Calculate penalties
@@ -4318,6 +4659,10 @@ static void generate_puzzle_wasm_internal(const char* difficulty) {
                (double)(tPenalties - tClues) * 1000.0 / CLOCKS_PER_SEC,
                (double)(tSolvable - tPenalties) * 1000.0 / CLOCKS_PER_SEC,
                initSolvable);
+    }
+
+    if (initSolvable) {
+        eliminateAdjacentZerosSymmetricallyChecked(difficulty);
     }
 
     // Store target loop and clues

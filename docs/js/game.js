@@ -1,3 +1,19 @@
+const SAVE_STORAGE_KEY = 'loopcourse_saved_game_v1';
+const SAVE_SCHEMA_VERSION = 1;
+const SAVE_LIMITS = {
+  MIN_ROWS: 3,
+  MAX_ROWS: 50,      // Matches loopcourse.c MAX_ROWS
+  MIN_COLS: 3,
+  MAX_COLS: 50,      // Matches loopcourse.c MAX_COLS
+  MAX_CELLS: 2500,   // Matches loopcourse.c MAX_CELLS
+  MAX_EDGES: 5500,   // Matches loopcourse.c MAX_EDGES
+  MAX_RAW_BYTES: 262144, // 256 KB hard cap before JSON.parse
+  MAX_HISTORY_GROUPS: 200,
+  MAX_CHANGES_PER_GROUP: 5500,
+  MAX_SECONDS: 86400 * 30
+};
+const ALLOWED_SAVED_DIFFICULTIES = new Set(['Easy', 'Medium', 'Hard', 'Master', 'Custom', 'easy', 'medium', 'hard', 'master']);
+
 class LoopCourseGame {
   constructor() {
     this.rows = 7;
@@ -16,6 +32,15 @@ class LoopCourseGame {
     // UI Interaction states
     this.isDragging = false;
     this.dragState = 0; // State being painted: -1, 0, or 1
+    this.mouseDownPos = null;
+    this.mouseDownOnHitbox = false;
+    this.mouseDownButton = -1;
+
+    // Navigation & Persistence guard states
+    this.backGuardArmed = false;
+    this.lastBackPressTime = 0;
+    this.allowBackExit = false;
+    this.toastTimer = null;
 
     // Timer
     this.timerInterval = null;
@@ -41,8 +66,11 @@ class LoopCourseGame {
     this.padding = 60; // Border padding in px
 
     this.initDOM();
+    this.initNavigationProtection();
     if (!this.checkCustomPuzzleLoad()) {
-      this.startNewGame();
+      if (!this.restoreSavedGame()) {
+        this.startNewGame();
+      }
     }
   }
 
@@ -73,8 +101,11 @@ class LoopCourseGame {
       if (this.gameCompleted || this.isPaused || this.isTouchMode) return;
       // Allow left-click (0) for drawing lines and right-click (2) for crosses
       if (e.button !== 0 && e.button !== 2) return;
+      this.mouseDownPos = { x: e.clientX, y: e.clientY };
+      this.mouseDownButton = e.button;
+      this.mouseDownOnHitbox = e.target.classList.contains('edge-hitbox');
       // If we clicked directly on an edge hitbox, let the hitbox handle it (to toggle correctly)
-      if (e.target.classList.contains('edge-hitbox')) return;
+      if (this.mouseDownOnHitbox) return;
 
       this.isDragging = true;
       this.lastMouseX = e.clientX;
@@ -111,6 +142,7 @@ class LoopCourseGame {
           autoColorBtn.classList.remove('active');
         }
         this.scheduleAutoColoring();
+        this.saveGameState();
       });
     }
     document.getElementById('btn-hint').addEventListener('click', () => this.giveHint());
@@ -133,8 +165,16 @@ class LoopCourseGame {
     });
 
     // Global drag end
-    const endDrag = () => {
+    const endDrag = (e) => {
       if (this.isDragging) {
+        const wasNoDragLeftClick = !this.isTouchMode &&
+          !this.mouseDownOnHitbox &&
+          this.mouseDownButton === 0 &&
+          this.currentDragGroup.length === 0 &&
+          e && e.type === 'mouseup' &&
+          this.mouseDownPos &&
+          Math.hypot(e.clientX - this.mouseDownPos.x, e.clientY - this.mouseDownPos.y) < 6;
+
         this.isDragging = false;
         this.mouseHistory = []; // Clear history buffer on drag end
         if (this.currentDragGroup.length > 0) {
@@ -143,8 +183,17 @@ class LoopCourseGame {
           this.currentDragGroup = [];
           this.updateUndoRedoButtons();
           this.checkWinCondition();
+          this.saveGameState();
+        } else if (wasNoDragLeftClick) {
+          const clueCell = this.findTappedClueCell(e.clientX, e.clientY);
+          if (clueCell) {
+            this.handleClueAssist(clueCell.r, clueCell.c, false);
+          }
         }
       }
+      this.mouseDownPos = null;
+      this.mouseDownOnHitbox = false;
+      this.mouseDownButton = -1;
     };
     window.addEventListener('mouseup', endDrag);
     window.addEventListener('touchend', endDrag);
@@ -342,7 +391,7 @@ class LoopCourseGame {
             this.currentDragGroup = [];
 
             if (navigator.vibrate) {
-              navigator.vibrate(40);
+              navigator.vibrate(25);
             }
 
             if (startEdgeIdx !== null) {
@@ -373,7 +422,7 @@ class LoopCourseGame {
             this.lastSVGX = startSVG.x;
             this.lastSVGY = startSVG.y;
           }
-        }, 300);
+        }, 180);
       }
     }, { passive: false });
 
@@ -481,7 +530,11 @@ class LoopCourseGame {
       }
 
       if (touchMode === 'maybe_draw') {
-        if (startEdgeIdx !== null) {
+        const clueCell = this.findTappedClueCell(touchStartX, touchStartY);
+        if (clueCell !== null) {
+          e.preventDefault();
+          this.handleClueAssist(clueCell.r, clueCell.c, true);
+        } else if (startEdgeIdx !== null) {
           e.preventDefault(); // Cancel emulated click/mousedown to prevent double trigger!
           this.handleEdgeClickTouch(startEdgeIdx);
         }
@@ -496,6 +549,7 @@ class LoopCourseGame {
           this.currentDragGroup = [];
           this.updateUndoRedoButtons();
           this.checkWinCondition();
+          this.saveGameState();
         }
       }
       touchMode = 'none';
@@ -766,7 +820,13 @@ class LoopCourseGame {
       try {
         const [dim, str] = pParam.split('_');
         const [cols, rows] = dim.split('x').map(Number);
-        if (rows && cols && str && str.length >= rows * cols) {
+        if (
+          Number.isInteger(rows) && Number.isInteger(cols) &&
+          rows >= SAVE_LIMITS.MIN_ROWS && rows <= SAVE_LIMITS.MAX_ROWS &&
+          cols >= SAVE_LIMITS.MIN_COLS && cols <= SAVE_LIMITS.MAX_COLS &&
+          rows * cols <= SAVE_LIMITS.MAX_CELLS &&
+          str && str.length >= rows * cols
+        ) {
           const clues2D = [];
           for (let r = 0; r < rows; r++) {
             const rowArr = [];
@@ -834,6 +894,8 @@ class LoopCourseGame {
 
   loadCustomGame(rows, cols, clues, solution, initialEdgeStates = null) {
     this.gameCompleted = false;
+    this.backGuardArmed = false;
+    this.lastBackPressTime = 0;
     this.resetHintFailedState();
     this.hasManuallyAdjusted = false;
     document.getElementById('victory-modal').classList.remove('active');
@@ -873,6 +935,7 @@ class LoopCourseGame {
 
     this.statusTextEl.innerHTML = 'パズル開始！線を引いて輪をつくりましょう';
     this.statusTextEl.classList.remove('loading');
+    this.saveGameState();
 
     // Automatically apply 3x3 LUT deductions from WASM solver
     // this.applyWasmDeduction(rows, cols, clues); // Disabled per user request, but kept for future reference
@@ -1080,6 +1143,7 @@ class LoopCourseGame {
     this.updateCluesHighlight();
     this.scheduleAutoColoring();
     this.checkWinCondition();
+    this.saveGameState();
     
     this.statusTextEl.textContent = statusMessage;
     
@@ -1098,6 +1162,9 @@ class LoopCourseGame {
     if (window.history && window.history.replaceState) {
       window.history.replaceState(null, '', window.location.pathname);
     }
+    this.clearSavedState();
+    this.backGuardArmed = false;
+    this.lastBackPressTime = 0;
     this.gameCompleted = false;
     this.resetHintFailedState();
     this.hasManuallyAdjusted = false;
@@ -1122,7 +1189,7 @@ class LoopCourseGame {
     try {
       // Instantiate background Worker ONCE (Persistent Worker pattern)
       if (!this.generatorWorker) {
-        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261127_v1`);
+        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261128_v2`);
       }
 
       // Set safety timeout to fallback to main-thread if worker crashes/stalls
@@ -1190,6 +1257,7 @@ class LoopCourseGame {
         this.renderBoard();
         this.startTimer();
         this.scheduleAutoColoring();
+        this.saveGameState();
 
         if (data.engineUsed === "WASM") {
           this.statusTextEl.innerHTML = '準備完了（<span class="engine-indicator wasm-engine">WASM高速エンジン ⚡</span>で非同期生成完了）！すべての数字を満たす1つのループを作ろう。';
@@ -1244,6 +1312,7 @@ class LoopCourseGame {
         this.renderBoard();
         this.startTimer();
         this.scheduleAutoColoring();
+        this.saveGameState();
 
         if (puzzle.engineUsed === "WASM") {
           this.statusTextEl.innerHTML = '準備完了（<span class="engine-indicator wasm-engine">WASM高速エンジン ⚡</span>で生成完了）！すべての数字を満たす1つのループを作ろう。';
@@ -1611,6 +1680,76 @@ class LoopCourseGame {
     cellGroup.classList.toggle('bg-color-b', isOutside);
   }
 
+  findTappedClueCell(clientX, clientY) {
+    if (!this.svg) return null;
+    const svgCoords = this.getSVGCoords(clientX, clientY);
+    const fx = (svgCoords.x - this.padding) / this.spacing;
+    const fy = (svgCoords.y - this.padding) / this.spacing;
+    const c = Math.floor(fx);
+    const r = Math.floor(fy);
+
+    if (r < 0 || r >= this.rows || c < 0 || c >= this.cols) return null;
+    if (this.clues[r][c] === null) return null;
+    if (Math.abs((fx - c) - 0.5) <= 0.28 && Math.abs((fy - r) - 0.5) <= 0.28) {
+      return { r, c };
+    }
+    return null;
+  }
+
+  handleClueAssist(r, c, isTouch = false) {
+    if (this.gameCompleted || this.isPaused) return false;
+    const clue = this.clues[r][c];
+    if (clue === null) return false;
+
+    const cellEdges = this.getCellEdges(r, c);
+    let lineCount = 0;
+    const emptyEdges = [];
+    for (const idx of cellEdges) {
+      if (this.edgeStates[idx] === 1) lineCount++;
+      else if (this.edgeStates[idx] === 0) emptyEdges.push(idx);
+    }
+    if (emptyEdges.length === 0) return false;
+
+    let targetState = null;
+    if (lineCount === clue) {
+      targetState = -1; // Fill remaining empty edges with ×
+    } else if (lineCount < clue && (lineCount + emptyEdges.length) === clue) {
+      targetState = 1; // Fill remaining empty edges with line
+    } else {
+      return false;
+    }
+
+    const wasDragging = this.isDragging;
+    this.isDragging = false;
+    const changes = [];
+    for (const edgeIdx of emptyEdges) {
+      changes.push({ edgeIdx, oldState: 0, newState: targetState });
+      this.applyEdgeStateChange(edgeIdx, targetState);
+    }
+    this.isDragging = wasDragging;
+
+    if (changes.length > 0) {
+      this.undoStack.push(changes);
+      this.redoStack = [];
+      this.updateUndoRedoButtons();
+      this.checkWinCondition();
+      this.saveGameState();
+
+      const cellGroup = this.cellElements && this.cellElements[r] ? this.cellElements[r][c] : null;
+      if (cellGroup) {
+        cellGroup.classList.remove('cell-assist-pulse');
+        void cellGroup.offsetWidth;
+        cellGroup.classList.add('cell-assist-pulse');
+        setTimeout(() => cellGroup.classList.remove('cell-assist-pulse'), 350);
+      }
+      if (isTouch && navigator.vibrate) {
+        navigator.vibrate(15);
+      }
+      return true;
+    }
+    return false;
+  }
+
   handleEdgeMouseDown(e, edgeIdx) {
     if (this.gameCompleted || this.isPaused) return;
 
@@ -1665,6 +1804,7 @@ class LoopCourseGame {
     this.updateUndoRedoButtons();
 
     this.checkWinCondition();
+    this.saveGameState();
   }
 
   handleEdgeDragEnter(edgeIdx, clientX = null, clientY = null) {
@@ -2020,6 +2160,7 @@ class LoopCourseGame {
     this.updateUndoRedoButtons();
     this.updateCluesHighlight();
     this.scheduleAutoColoring();
+    this.saveGameState();
   }
 
   redo() {
@@ -2044,6 +2185,7 @@ class LoopCourseGame {
     this.updateUndoRedoButtons();
     this.updateCluesHighlight();
     this.scheduleAutoColoring();
+    this.saveGameState();
   }
 
   resetBoard() {
@@ -2075,6 +2217,7 @@ class LoopCourseGame {
       this.redoStack = [];
       this.updateUndoRedoButtons();
       this.updateCluesHighlight();
+      this.saveGameState();
     }
   }
 
@@ -2130,6 +2273,7 @@ class LoopCourseGame {
 
         this.statusTextEl.textContent = `💡 ヒント：${hint.reason}`;
         this.checkWinCondition();
+        this.saveGameState();
       } else {
         const hintIdx = hint.edgeIdx;
         const oldState = 0;
@@ -2156,6 +2300,7 @@ class LoopCourseGame {
 
         this.statusTextEl.textContent = `💡 ヒント：${hint.reason}`;
         this.checkWinCondition();
+        this.saveGameState();
       }
     } else {
       // 4. If no logical hint was found, check if there are undecided edges
@@ -2309,6 +2454,9 @@ class LoopCourseGame {
 
     if (solver.isSolved()) {
       this.gameCompleted = true;
+      this.backGuardArmed = false;
+      this.lastBackPressTime = 0;
+      this.clearSavedState();
       this.stopTimer();
       this.triggerWinAnimation();
     }
@@ -2334,27 +2482,435 @@ class LoopCourseGame {
   replayCurrentPuzzle() {
     document.getElementById('victory-modal').classList.remove('active');
     this.gameCompleted = false;
+    this.backGuardArmed = false;
+    this.lastBackPressTime = 0;
     this.edgeStates.fill(0);
     this.cellStates.fill(0);
     this.undoStack = [];
     this.redoStack = [];
+    this.updateUndoRedoButtons();
     this.renderBoard();
-    this.resetTimer();
-    this.startTimer();
+    this.startTimer(0);
+    this.saveGameState();
     this.statusTextEl.textContent = 'ゲーム再スタート！';
   }
 
+  // Persistence & Navigation Protection (Auto-save + Android Back Guard)
+  hasUserProgress() {
+    if (this.gameCompleted || !this.edgeStates || this.edgeStates.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < this.edgeStates.length; i++) {
+      if (this.edgeStates[i] !== 0) return true;
+    }
+    return false;
+  }
+
+  encodeClues(clues, rows, cols) {
+    let out = '';
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const v = clues[r][c];
+        out += (v === null || v === undefined) ? '.' : String(v);
+      }
+    }
+    return out;
+  }
+
+  encodeEdges(arr, expectedLen) {
+    let out = '';
+    for (let i = 0; i < expectedLen; i++) {
+      const v = arr[i];
+      if (v === 1) out += '1';
+      else if (v === -1) out += 'x';
+      else out += '0';
+    }
+    return out;
+  }
+
+  encodeHistoryStack(stack) {
+    if (!Array.isArray(stack) || stack.length === 0) return [];
+    const startIdx = Math.max(0, stack.length - SAVE_LIMITS.MAX_HISTORY_GROUPS);
+    const result = [];
+    for (let i = startIdx; i < stack.length; i++) {
+      const group = stack[i];
+      if (!Array.isArray(group) || group.length === 0 || group.length > SAVE_LIMITS.MAX_CHANGES_PER_GROUP) continue;
+      result.push(group.map(ch => [ch.edgeIdx, ch.oldState, ch.newState]));
+    }
+    return result;
+  }
+
+  decodeAndValidateHistoryStack(rawStack, numEdges) {
+    if (!Array.isArray(rawStack) || rawStack.length > SAVE_LIMITS.MAX_HISTORY_GROUPS) {
+      return [];
+    }
+    const decoded = [];
+    for (const rawGroup of rawStack) {
+      if (!Array.isArray(rawGroup) || rawGroup.length === 0 || rawGroup.length > SAVE_LIMITS.MAX_CHANGES_PER_GROUP) {
+        return [];
+      }
+      const group = [];
+      for (const item of rawGroup) {
+        if (!Array.isArray(item) || item.length !== 3) return [];
+        const [edgeIdx, oldState, newState] = item;
+        if (
+          !Number.isInteger(edgeIdx) || edgeIdx < 0 || edgeIdx >= numEdges ||
+          (oldState !== -1 && oldState !== 0 && oldState !== 1) ||
+          (newState !== -1 && newState !== 0 && newState !== 1)
+        ) {
+          return [];
+        }
+        group.push({ edgeIdx, oldState, newState });
+      }
+      decoded.push(group);
+    }
+    return decoded;
+  }
+
+  validateAndParseSavedState(raw) {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > SAVE_LIMITS.MAX_RAW_BYTES) {
+      return null;
+    }
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (e) {
+      return null;
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+    if (data.version !== SAVE_SCHEMA_VERSION) return null;
+
+    const { rows, cols } = data;
+    if (
+      !Number.isInteger(rows) || !Number.isInteger(cols) ||
+      rows < SAVE_LIMITS.MIN_ROWS || rows > SAVE_LIMITS.MAX_ROWS ||
+      cols < SAVE_LIMITS.MIN_COLS || cols > SAVE_LIMITS.MAX_COLS ||
+      rows * cols > SAVE_LIMITS.MAX_CELLS
+    ) {
+      return null;
+    }
+
+    const expectedEdges = (rows + 1) * cols + rows * (cols + 1);
+    if (expectedEdges <= 0 || expectedEdges > SAVE_LIMITS.MAX_EDGES) {
+      return null;
+    }
+
+    if (typeof data.clues !== 'string' || data.clues.length !== rows * cols || !/^[.0-3]+$/.test(data.clues)) {
+      return null;
+    }
+    if (typeof data.edgeStates !== 'string' || data.edgeStates.length !== expectedEdges || !/^[01x]+$/.test(data.edgeStates)) {
+      return null;
+    }
+    if (
+      data.solution !== null &&
+      (typeof data.solution !== 'string' || data.solution.length !== expectedEdges || !/^[01x]+$/.test(data.solution))
+    ) {
+      return null;
+    }
+
+    const clues = [];
+    for (let r = 0; r < rows; r++) {
+      const rowArr = [];
+      for (let c = 0; c < cols; c++) {
+        const ch = data.clues[r * cols + c];
+        rowArr.push(ch === '.' ? null : parseInt(ch, 10));
+      }
+      clues.push(rowArr);
+    }
+
+    const decodeEdgeStr = (str) => {
+      const arr = new Int8Array(expectedEdges);
+      for (let i = 0; i < expectedEdges; i++) {
+        const ch = str[i];
+        arr[i] = (ch === '1') ? 1 : ((ch === 'x') ? -1 : 0);
+      }
+      return arr;
+    };
+
+    const edgeStates = decodeEdgeStr(data.edgeStates);
+    const solution = data.solution ? decodeEdgeStr(data.solution) : new Int8Array(expectedEdges);
+
+    const rawSec = Number.isFinite(data.secondsElapsed) ? Math.floor(data.secondsElapsed) : 0;
+    const secondsElapsed = Math.max(0, Math.min(SAVE_LIMITS.MAX_SECONDS, rawSec));
+    const difficulty = (typeof data.difficulty === 'string' && ALLOWED_SAVED_DIFFICULTIES.has(data.difficulty))
+      ? data.difficulty
+      : 'Medium';
+
+    const undoStack = this.decodeAndValidateHistoryStack(data.undoStack, expectedEdges);
+    const redoStack = this.decodeAndValidateHistoryStack(data.redoStack, expectedEdges);
+
+    return {
+      rows,
+      cols,
+      expectedEdges,
+      difficulty,
+      clues,
+      edgeStates,
+      solution,
+      undoStack,
+      redoStack,
+      secondsElapsed,
+      autoColorEnabled: Boolean(data.autoColorEnabled)
+    };
+  }
+
+  saveGameState() {
+    if (this.gameCompleted) return;
+    if (
+      !Number.isInteger(this.rows) || !Number.isInteger(this.cols) ||
+      this.rows < SAVE_LIMITS.MIN_ROWS || this.rows > SAVE_LIMITS.MAX_ROWS ||
+      this.cols < SAVE_LIMITS.MIN_COLS || this.cols > SAVE_LIMITS.MAX_COLS ||
+      this.rows * this.cols > SAVE_LIMITS.MAX_CELLS
+    ) {
+      return;
+    }
+    const expectedEdges = (this.rows + 1) * this.cols + this.rows * (this.cols + 1);
+    if (
+      expectedEdges > SAVE_LIMITS.MAX_EDGES ||
+      !this.clues || this.clues.length !== this.rows ||
+      !this.edgeStates || this.edgeStates.length !== expectedEdges
+    ) {
+      return;
+    }
+
+    const hasSolution = this.solution && this.solution.length === expectedEdges;
+    const payload = {
+      version: SAVE_SCHEMA_VERSION,
+      rows: this.rows,
+      cols: this.cols,
+      difficulty: this.difficulty || 'Medium',
+      clues: this.encodeClues(this.clues, this.rows, this.cols),
+      edgeStates: this.encodeEdges(this.edgeStates, expectedEdges),
+      solution: hasSolution ? this.encodeEdges(this.solution, expectedEdges) : null,
+      undoStack: this.encodeHistoryStack(this.undoStack),
+      redoStack: this.encodeHistoryStack(this.redoStack),
+      secondsElapsed: Math.max(0, Math.min(SAVE_LIMITS.MAX_SECONDS, Math.floor(this.secondsElapsed || 0))),
+      autoColorEnabled: Boolean(this.autoColorEnabled),
+      savedAt: Date.now()
+    };
+
+    try {
+      let json = JSON.stringify(payload);
+      if (json.length > SAVE_LIMITS.MAX_RAW_BYTES) {
+        payload.undoStack = [];
+        payload.redoStack = [];
+        json = JSON.stringify(payload);
+      }
+      if (json.length <= SAVE_LIMITS.MAX_RAW_BYTES && window.localStorage) {
+        window.localStorage.setItem(SAVE_STORAGE_KEY, json);
+      }
+    } catch (e) {
+      console.warn('Failed to save game state:', e);
+    }
+
+    if (this.hasUserProgress()) {
+      this.armBackGuard();
+    }
+  }
+
+  clearSavedState() {
+    try {
+      if (window.localStorage) {
+        window.localStorage.removeItem(SAVE_STORAGE_KEY);
+      }
+    } catch (e) {
+      console.warn('Failed to clear saved game state:', e);
+    }
+  }
+
+  restoreSavedGame() {
+    let raw = null;
+    try {
+      if (!window.localStorage) return false;
+      raw = window.localStorage.getItem(SAVE_STORAGE_KEY);
+    } catch (e) {
+      console.warn('Failed to access localStorage:', e);
+      return false;
+    }
+    if (!raw) return false;
+
+    const parsed = this.validateAndParseSavedState(raw);
+    if (!parsed) {
+      console.warn('Discarding incompatible or corrupted saved game state.');
+      this.clearSavedState();
+      return false;
+    }
+
+    this.gameCompleted = false;
+    this.backGuardArmed = false;
+    this.lastBackPressTime = 0;
+    this.resetHintFailedState();
+    this.hasManuallyAdjusted = false;
+    const victoryModal = document.getElementById('victory-modal');
+    if (victoryModal) victoryModal.classList.remove('active');
+
+    this.rows = parsed.rows;
+    this.cols = parsed.cols;
+    this.clues = parsed.clues;
+    this.solution = parsed.solution;
+    this.difficulty = parsed.difficulty;
+    this.numH = (this.rows + 1) * this.cols;
+    this.numV = this.rows * (this.cols + 1);
+    this.numEdges = parsed.expectedEdges;
+    this.edgeStates = parsed.edgeStates;
+    this.cellStates = new Int8Array(this.rows * this.cols);
+    this.undoStack = parsed.undoStack;
+    this.redoStack = parsed.redoStack;
+    this.currentDragGroup = [];
+    this.autoColorEnabled = parsed.autoColorEnabled;
+
+    const selectSizeEl = document.getElementById('select-size');
+    if (selectSizeEl) {
+      const targetVal = `${this.cols}x${this.rows}`;
+      let hasOpt = false;
+      for (const opt of selectSizeEl.options) {
+        if (opt.value === targetVal) {
+          hasOpt = true;
+          break;
+        }
+      }
+      if (!hasOpt) {
+        const newOpt = document.createElement('option');
+        newOpt.value = targetVal;
+        newOpt.textContent = `カスタム ${this.cols} x ${this.rows}`;
+        selectSizeEl.appendChild(newOpt);
+      }
+      selectSizeEl.value = targetVal;
+    }
+
+    const selectDiffEl = document.getElementById('select-difficulty');
+    if (selectDiffEl) {
+      for (const opt of selectDiffEl.options) {
+        if (opt.value.toLowerCase() === String(this.difficulty).toLowerCase()) {
+          selectDiffEl.value = opt.value;
+          break;
+        }
+      }
+    }
+
+    const autoColorBtn = document.getElementById('btn-autocolor');
+    if (autoColorBtn) {
+      autoColorBtn.classList.toggle('active', this.autoColorEnabled);
+    }
+
+    this.updateUndoRedoButtons();
+    this.renderBoard();
+    this.updateCluesHighlight();
+    this.startTimer(parsed.secondsElapsed);
+    this.scheduleAutoColoring();
+
+    if (this.statusTextEl) {
+      this.statusTextEl.textContent = '前回の途中データを復元しました！続きから再開できます。';
+      this.statusTextEl.classList.remove('loading');
+    }
+
+    if (this.hasUserProgress()) {
+      this.armBackGuard();
+    }
+    return true;
+  }
+
+  showToast(message, durationMs = 2600) {
+    const toastEl = document.getElementById('app-toast');
+    if (!toastEl) return;
+    toastEl.textContent = message;
+    toastEl.classList.add('show');
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer);
+    }
+    this.toastTimer = setTimeout(() => {
+      toastEl.classList.remove('show');
+      this.toastTimer = null;
+    }, durationMs);
+  }
+
+  armBackGuard() {
+    if (this.backGuardArmed || !window.history || typeof window.history.pushState !== 'function') {
+      return;
+    }
+    try {
+      if (!(window.history.state && window.history.state.loopCourseGuard)) {
+        window.history.pushState({ loopCourseGuard: true }, '', window.location.href);
+      }
+      this.backGuardArmed = true;
+    } catch (e) {
+      console.warn('Failed to arm back navigation guard:', e);
+    }
+  }
+
+  initNavigationProtection() {
+    window.addEventListener('popstate', () => {
+      if (this.allowBackExit) {
+        return;
+      }
+      if (!this.gameCompleted) {
+        this.saveGameState();
+      }
+      if (!this.hasUserProgress() || this.gameCompleted) {
+        this.backGuardArmed = false;
+        this.lastBackPressTime = 0;
+        return;
+      }
+
+      const now = Date.now();
+      if (now - this.lastBackPressTime < 2500) {
+        this.allowBackExit = true;
+        this.backGuardArmed = false;
+        this.lastBackPressTime = 0;
+        if (window.history && typeof window.history.back === 'function') {
+          window.history.back();
+        }
+        return;
+      }
+
+      this.lastBackPressTime = now;
+      this.backGuardArmed = false;
+      this.armBackGuard();
+      this.showToast('プレイ内容を自動保存しました。もう一度「戻る」を押すとページを離れます');
+    });
+
+    window.addEventListener('beforeunload', (e) => {
+      if (!this.gameCompleted) {
+        this.saveGameState();
+      }
+      if (this.hasUserProgress() && !this.gameCompleted) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden' && !this.gameCompleted) {
+          this.saveGameState();
+        }
+      });
+    }
+
+    window.addEventListener('pagehide', () => {
+      if (!this.gameCompleted) {
+        this.saveGameState();
+      }
+    });
+  }
+
   // Timer Management
-  startTimer() {
+  startTimer(initialSeconds = 0) {
     this.stopTimer();
-    this.secondsElapsed = 0;
-    this.timerEl.textContent = '00:00';
+    const safeInitial = Number.isFinite(initialSeconds)
+      ? Math.max(0, Math.min(SAVE_LIMITS.MAX_SECONDS, Math.floor(initialSeconds)))
+      : 0;
+    this.secondsElapsed = safeInitial;
+    this.timerEl.textContent = this.formatTime(this.secondsElapsed);
     this.isPaused = false;
 
     this.timerInterval = setInterval(() => {
       if (!this.isPaused && !this.gameCompleted) {
         this.secondsElapsed++;
         this.timerEl.textContent = this.formatTime(this.secondsElapsed);
+        if (this.secondsElapsed % 10 === 0) {
+          this.saveGameState();
+        }
       }
     }, 1000);
   }

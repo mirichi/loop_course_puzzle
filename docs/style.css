@@ -448,6 +448,15 @@ select:focus {
   box-shadow: 0 0 10px rgba(0, 242, 254, 0.15) !important;
 }
 
+.cell-clue-group.cell-assist-pulse .cell-bg {
+  animation: cell-assist-flash 0.32s ease-out;
+}
+
+@keyframes cell-assist-flash {
+  0% { fill: rgba(0, 242, 254, 0.32); }
+  100% { fill: transparent; }
+}
+
 .action-btn:disabled {
   opacity: 0.3;
   cursor: not-allowed;
@@ -769,4 +778,29 @@ select:focus {
     font-size: 0.8rem;
     letter-spacing: 3px;
   }
+}
+
+.app-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translate(-50%, 16px);
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(0, 242, 254, 0.45);
+  color: var(--text-main);
+  max-width: calc(100vw - 32px);
+  text-align: center;
+  padding: 12px 18px;
+  border-radius: 12px;
+  font-size: 0.85rem;
+  z-index: 1200;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+.app-toast.show {
+  opacity: 1;
+  transform: translate(-50%, 0);
 }
