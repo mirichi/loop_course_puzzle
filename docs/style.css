@@ -448,15 +448,6 @@ select:focus {
   box-shadow: 0 0 10px rgba(0, 242, 254, 0.15) !important;
 }
 
-.cell-clue-group.cell-assist-pulse .cell-bg {
-  animation: cell-assist-flash 0.32s ease-out;
-}
-
-@keyframes cell-assist-flash {
-  0% { fill: rgba(0, 242, 254, 0.32); }
-  100% { fill: transparent; }
-}
-
 .action-btn:disabled {
   opacity: 0.3;
   cursor: not-allowed;

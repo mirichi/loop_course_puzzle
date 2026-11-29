@@ -2739,35 +2739,36 @@ class LoopCourseHintSolver {
       return true;
     };
 
-    // --- SPECIAL CROSS-PHASE: AUTO-FILL ALL OBVIOUS CROSSES AT ONCE ---
+    // --- SPECIAL CROSS-PHASE: AUTO-FILL ALL OBVIOUS CROSSES AT ONCE (WITH CASCADE) ---
     if (allowMulti) {
+      const simEdges = new Int8Array(edgeStates);
+      const simSolver = new LoopCourseHintSolver(rows, cols, clues, simEdges, solution);
       const obviousCrosses = [];
       const seenEdges = new Set();
 
-      // From cell constraints
-      const cellCrosses = solver.checkCellConstraints().filter(h => h.state === -1 && isSafe(h.edgeIdx, -1));
-      for (const h of cellCrosses) {
-        if (!seenEdges.has(h.edgeIdx)) {
-          seenEdges.add(h.edgeIdx);
-          obviousCrosses.push({ edgeIdx: h.edgeIdx, state: -1 });
-        }
-      }
+      const crossOnlyRules = [
+        () => simSolver.checkCellConstraints(),
+        () => simSolver.checkDotConstraints(),
+        () => simSolver.checkAdjacent3s(),
+        () => simSolver.check1CornerOutsideCrosses()
+      ];
 
-      // From dot constraints
-      const dotCrosses = solver.checkDotConstraints().filter(h => h.state === -1 && isSafe(h.edgeIdx, -1));
-      for (const h of dotCrosses) {
-        if (!seenEdges.has(h.edgeIdx)) {
-          seenEdges.add(h.edgeIdx);
-          obviousCrosses.push({ edgeIdx: h.edgeIdx, state: -1 });
-        }
-      }
-
-      // From adjacent 3s crosses (separating line extensions)
-      const adj3sCrosses = solver.checkAdjacent3s().filter(h => h.state === -1 && isSafe(h.edgeIdx, -1));
-      for (const h of adj3sCrosses) {
-        if (!seenEdges.has(h.edgeIdx)) {
-          seenEdges.add(h.edgeIdx);
-          obviousCrosses.push({ edgeIdx: h.edgeIdx, state: -1 });
+      let changed = true;
+      let iter = 0;
+      const maxIter = 100;
+      while (changed && iter < maxIter) {
+        changed = false;
+        iter++;
+        for (const rule of crossOnlyRules) {
+          const candidates = rule();
+          for (const h of candidates) {
+            if (h.state === -1 && simEdges[h.edgeIdx] === 0 && !seenEdges.has(h.edgeIdx) && isSafe(h.edgeIdx, -1)) {
+              seenEdges.add(h.edgeIdx);
+              simEdges[h.edgeIdx] = -1;
+              obviousCrosses.push({ edgeIdx: h.edgeIdx, state: -1 });
+              changed = true;
+            }
+          }
         }
       }
 
@@ -2776,7 +2777,7 @@ class LoopCourseHintSolver {
           isMulti: true,
           changes: obviousCrosses,
           state: -1,
-          reason: `マスに既定の線が入っている箇所、ドットから線が2本出ている箇所、および隣接する3の境界の延長線上（合計 ${obviousCrosses.length} 箇所）の×をすべて埋めました。`
+          reason: `自明な×（満足済み数字・行き止まり／2本済みドット・角の外側が×の1・隣接3延長）を連鎖分含め合計 ${obviousCrosses.length} 箇所埋めました。`
         };
       }
     }

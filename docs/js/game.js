@@ -32,9 +32,6 @@ class LoopCourseGame {
     // UI Interaction states
     this.isDragging = false;
     this.dragState = 0; // State being painted: -1, 0, or 1
-    this.mouseDownPos = null;
-    this.mouseDownOnHitbox = false;
-    this.mouseDownButton = -1;
 
     // Navigation & Persistence guard states
     this.backGuardArmed = false;
@@ -101,11 +98,8 @@ class LoopCourseGame {
       if (this.gameCompleted || this.isPaused || this.isTouchMode) return;
       // Allow left-click (0) for drawing lines and right-click (2) for crosses
       if (e.button !== 0 && e.button !== 2) return;
-      this.mouseDownPos = { x: e.clientX, y: e.clientY };
-      this.mouseDownButton = e.button;
-      this.mouseDownOnHitbox = e.target.classList.contains('edge-hitbox');
       // If we clicked directly on an edge hitbox, let the hitbox handle it (to toggle correctly)
-      if (this.mouseDownOnHitbox) return;
+      if (e.target.classList.contains('edge-hitbox')) return;
 
       this.isDragging = true;
       this.lastMouseX = e.clientX;
@@ -165,16 +159,8 @@ class LoopCourseGame {
     });
 
     // Global drag end
-    const endDrag = (e) => {
+    const endDrag = () => {
       if (this.isDragging) {
-        const wasNoDragLeftClick = !this.isTouchMode &&
-          !this.mouseDownOnHitbox &&
-          this.mouseDownButton === 0 &&
-          this.currentDragGroup.length === 0 &&
-          e && e.type === 'mouseup' &&
-          this.mouseDownPos &&
-          Math.hypot(e.clientX - this.mouseDownPos.x, e.clientY - this.mouseDownPos.y) < 6;
-
         this.isDragging = false;
         this.mouseHistory = []; // Clear history buffer on drag end
         if (this.currentDragGroup.length > 0) {
@@ -184,16 +170,8 @@ class LoopCourseGame {
           this.updateUndoRedoButtons();
           this.checkWinCondition();
           this.saveGameState();
-        } else if (wasNoDragLeftClick) {
-          const clueCell = this.findTappedClueCell(e.clientX, e.clientY);
-          if (clueCell) {
-            this.handleClueAssist(clueCell.r, clueCell.c, false);
-          }
         }
       }
-      this.mouseDownPos = null;
-      this.mouseDownOnHitbox = false;
-      this.mouseDownButton = -1;
     };
     window.addEventListener('mouseup', endDrag);
     window.addEventListener('touchend', endDrag);
@@ -391,7 +369,7 @@ class LoopCourseGame {
             this.currentDragGroup = [];
 
             if (navigator.vibrate) {
-              navigator.vibrate(25);
+              navigator.vibrate(40);
             }
 
             if (startEdgeIdx !== null) {
@@ -422,7 +400,7 @@ class LoopCourseGame {
             this.lastSVGX = startSVG.x;
             this.lastSVGY = startSVG.y;
           }
-        }, 180);
+        }, 300);
       }
     }, { passive: false });
 
@@ -530,11 +508,7 @@ class LoopCourseGame {
       }
 
       if (touchMode === 'maybe_draw') {
-        const clueCell = this.findTappedClueCell(touchStartX, touchStartY);
-        if (clueCell !== null) {
-          e.preventDefault();
-          this.handleClueAssist(clueCell.r, clueCell.c, true);
-        } else if (startEdgeIdx !== null) {
+        if (startEdgeIdx !== null) {
           e.preventDefault(); // Cancel emulated click/mousedown to prevent double trigger!
           this.handleEdgeClickTouch(startEdgeIdx);
         }
@@ -1678,76 +1652,6 @@ class LoopCourseGame {
 
     cellGroup.classList.toggle('bg-color-a', isInside);
     cellGroup.classList.toggle('bg-color-b', isOutside);
-  }
-
-  findTappedClueCell(clientX, clientY) {
-    if (!this.svg) return null;
-    const svgCoords = this.getSVGCoords(clientX, clientY);
-    const fx = (svgCoords.x - this.padding) / this.spacing;
-    const fy = (svgCoords.y - this.padding) / this.spacing;
-    const c = Math.floor(fx);
-    const r = Math.floor(fy);
-
-    if (r < 0 || r >= this.rows || c < 0 || c >= this.cols) return null;
-    if (this.clues[r][c] === null) return null;
-    if (Math.abs((fx - c) - 0.5) <= 0.28 && Math.abs((fy - r) - 0.5) <= 0.28) {
-      return { r, c };
-    }
-    return null;
-  }
-
-  handleClueAssist(r, c, isTouch = false) {
-    if (this.gameCompleted || this.isPaused) return false;
-    const clue = this.clues[r][c];
-    if (clue === null) return false;
-
-    const cellEdges = this.getCellEdges(r, c);
-    let lineCount = 0;
-    const emptyEdges = [];
-    for (const idx of cellEdges) {
-      if (this.edgeStates[idx] === 1) lineCount++;
-      else if (this.edgeStates[idx] === 0) emptyEdges.push(idx);
-    }
-    if (emptyEdges.length === 0) return false;
-
-    let targetState = null;
-    if (lineCount === clue) {
-      targetState = -1; // Fill remaining empty edges with ×
-    } else if (lineCount < clue && (lineCount + emptyEdges.length) === clue) {
-      targetState = 1; // Fill remaining empty edges with line
-    } else {
-      return false;
-    }
-
-    const wasDragging = this.isDragging;
-    this.isDragging = false;
-    const changes = [];
-    for (const edgeIdx of emptyEdges) {
-      changes.push({ edgeIdx, oldState: 0, newState: targetState });
-      this.applyEdgeStateChange(edgeIdx, targetState);
-    }
-    this.isDragging = wasDragging;
-
-    if (changes.length > 0) {
-      this.undoStack.push(changes);
-      this.redoStack = [];
-      this.updateUndoRedoButtons();
-      this.checkWinCondition();
-      this.saveGameState();
-
-      const cellGroup = this.cellElements && this.cellElements[r] ? this.cellElements[r][c] : null;
-      if (cellGroup) {
-        cellGroup.classList.remove('cell-assist-pulse');
-        void cellGroup.offsetWidth;
-        cellGroup.classList.add('cell-assist-pulse');
-        setTimeout(() => cellGroup.classList.remove('cell-assist-pulse'), 350);
-      }
-      if (isTouch && navigator.vibrate) {
-        navigator.vibrate(15);
-      }
-      return true;
-    }
-    return false;
   }
 
   handleEdgeMouseDown(e, edgeIdx) {
