@@ -16,7 +16,7 @@ let wasmSetSolverDifficulty = null;
 
 // Asynchronously load the LoopCourse WebAssembly module with strict cache-busting
 if (typeof createLoopCourseModule === 'function') {
-  const wasmVersion = "20261128_v2";
+  const wasmVersion = "20261129_v1";
   createLoopCourseModule({
     locateFile: function(path, prefix) {
       if (path.endsWith('.wasm')) {

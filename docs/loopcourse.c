@@ -3809,7 +3809,8 @@ static inline void measureCornerRuns(int vr, int vc, int s, int* outStairLen, in
 // Strict O(1) simple-point check preserving single closed loop, no holes, no checkerboard,
 // no 4x4 homogeneous block, area bounds, and non-empty sector coverage.
 static bool canFlipCell(int r, int c, int insideCount, int minInside, int maxInside,
-                        int numSectorsX, int numSectorsY, const int sectorCounts[4][4]) {
+                        int numSectorsX, int numSectorsY, const int sectorCounts[4][4],
+                        const int rimCounts[4]) {
     int cur = genCells[r][c];
     int nxt = cur ^ 1;
     if (cur == 0 && insideCount + 1 > maxInside) return false;
@@ -3821,6 +3822,10 @@ static bool canFlipCell(int r, int c, int insideCount, int minInside, int maxIns
         if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
             if (sectorCounts[sy][sx] <= 1) return false;
         }
+        if (r == 0 && rimCounts[0] <= 1) return false;
+        if (r == rows - 1 && rimCounts[1] <= 1) return false;
+        if (c == 0 && rimCounts[2] <= 1) return false;
+        if (c == cols - 1 && rimCounts[3] <= 1) return false;
     }
 
     int ring[8] = {
@@ -3975,6 +3980,36 @@ static double localLoopCost(int r, int c) {
         }
     }
 
+    // E. Penalize long empty runs (>= 6) along the outermost border rows/cols
+    if (r == 0 || r == rows - 1) {
+        int cMin = (c - 7 > 0) ? (c - 7) : 0;
+        int cMax = (c + 7 < cols) ? (c + 7) : (cols - 1);
+        int run = 0;
+        for (int cc = cMin; cc <= cMax; cc++) {
+            if (genCells[r][cc] == 0) {
+                run++;
+            } else {
+                if (run >= 6) cost += (double)((run - 5) * (run - 5)) * 12.0;
+                run = 0;
+            }
+        }
+        if (run >= 6) cost += (double)((run - 5) * (run - 5)) * 12.0;
+    }
+    if (c == 0 || c == cols - 1) {
+        int rMin = (r - 7 > 0) ? (r - 7) : 0;
+        int rMax = (r + 7 < rows) ? (r + 7) : (rows - 1);
+        int run = 0;
+        for (int rr = rMin; rr <= rMax; rr++) {
+            if (genCells[rr][c] == 0) {
+                run++;
+            } else {
+                if (run >= 6) cost += (double)((run - 5) * (run - 5)) * 12.0;
+                run = 0;
+            }
+        }
+        if (run >= 6) cost += (double)((run - 5) * (run - 5)) * 12.0;
+    }
+
     return cost;
 }
 
@@ -4016,10 +4051,10 @@ static void generateRandomLoop() {
         int startR = rand() % rows;
         int startC = rand() % cols;
         genCells[startR][startC] = 1;
-        if (startR <= 1) borderSeg[0][(startC * numSectorsX) / cols]++;
-        if (startR >= rows - 2) borderSeg[1][(startC * numSectorsX) / cols]++;
-        if (startC <= 1) borderSeg[2][(startR * numSectorsY) / rows]++;
-        if (startC >= cols - 2) borderSeg[3][(startR * numSectorsY) / rows]++;
+        if (startR == 0) borderSeg[0][(startC * numSectorsX) / cols]++;
+        if (startR == rows - 1) borderSeg[1][(startC * numSectorsX) / cols]++;
+        if (startC == 0) borderSeg[2][(startR * numSectorsY) / rows]++;
+        if (startC == cols - 1) borderSeg[3][(startR * numSectorsY) / rows]++;
         for (int dy = -2; dy <= 0; dy++) {
             for (int dx = -2; dx <= 0; dx++) {
                 block3x3Ones[startR + dy + 2][startC + dx + 2]++;
@@ -4198,11 +4233,11 @@ static void generateRandomLoop() {
                 }
 
                 double borderBonus = 1.0;
-                if (r <= 1 && borderSeg[0][(c * numSectorsX) / cols] == 0) borderBonus *= 1.5;
-                if (r >= rows - 2 && borderSeg[1][(c * numSectorsX) / cols] == 0) borderBonus *= 1.5;
-                if (c <= 1 && borderSeg[2][(r * numSectorsY) / rows] == 0) borderBonus *= 1.5;
-                if (c >= cols - 2 && borderSeg[3][(r * numSectorsY) / rows] == 0) borderBonus *= 1.5;
-                if (borderBonus > 1.8) borderBonus = 1.8;
+                if (r == 0 && borderSeg[0][(c * numSectorsX) / cols] == 0) borderBonus *= 1.6;
+                if (r == rows - 1 && borderSeg[1][(c * numSectorsX) / cols] == 0) borderBonus *= 1.6;
+                if (c == 0 && borderSeg[2][(r * numSectorsY) / rows] == 0) borderBonus *= 1.6;
+                if (c == cols - 1 && borderSeg[3][(r * numSectorsY) / rows] == 0) borderBonus *= 1.6;
+                if (borderBonus > 2.0) borderBonus = 2.0;
 
                 double breakerBonus = 1.0 + 1.0 * brokenOutsideBlocks;
                 double score = neighborScore * bendMultiplier * sectorBonus * breakerBonus * borderBonus;
@@ -4244,10 +4279,10 @@ static void generateRandomLoop() {
 
             genCells[cr][cc] = 1;
             insideCount++;
-            if (cr <= 1) borderSeg[0][(cc * numSectorsX) / cols]++;
-            if (cr >= rows - 2) borderSeg[1][(cc * numSectorsX) / cols]++;
-            if (cc <= 1) borderSeg[2][(cr * numSectorsY) / rows]++;
-            if (cc >= cols - 2) borderSeg[3][(cr * numSectorsY) / rows]++;
+            if (cr == 0) borderSeg[0][(cc * numSectorsX) / cols]++;
+            if (cr == rows - 1) borderSeg[1][(cc * numSectorsX) / cols]++;
+            if (cc == 0) borderSeg[2][(cr * numSectorsY) / rows]++;
+            if (cc == cols - 1) borderSeg[3][(cr * numSectorsY) / rows]++;
             for (int dy = -2; dy <= 0; dy++) {
                 for (int dx = -2; dx <= 0; dx++) {
                     block3x3Ones[cr + dy + 2][cc + dx + 2]++;
@@ -4286,7 +4321,7 @@ static void generateRandomLoop() {
         }
 
         bool borderBandsOk = true;
-        if (rows >= 10 && cols >= 10) {
+        if (rows >= 5 && cols >= 5) {
             int sTop = 0, sBot = 0, sLeft = 0, sRight = 0;
             for (int sx = 0; sx < numSectorsX; sx++) {
                 sTop += borderSeg[0][sx];
@@ -4313,6 +4348,7 @@ static void generateRandomLoop() {
         int insideCount = 0;
         int sectorCounts[4][4];
         memset(sectorCounts, 0, sizeof(sectorCounts));
+        int rimCounts[4] = {0, 0, 0, 0};
         for (int r = 0; r < rows; r++) {
             for (int c = 0; c < cols; c++) {
                 if (genCells[r][c] == 1) {
@@ -4322,6 +4358,10 @@ static void generateRandomLoop() {
                     if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) {
                         sectorCounts[sy][sx]++;
                     }
+                    if (r == 0) rimCounts[0]++;
+                    if (r == rows - 1) rimCounts[1]++;
+                    if (c == 0) rimCounts[2]++;
+                    if (c == cols - 1) rimCounts[3]++;
                 }
             }
         }
@@ -4351,7 +4391,7 @@ static void generateRandomLoop() {
                 int r = idx / cols;
                 int c = idx % cols;
 
-                if (!canFlipCell(r, c, insideCount, minInside, maxInside, numSectorsX, numSectorsY, sectorCounts)) {
+                if (!canFlipCell(r, c, insideCount, minInside, maxInside, numSectorsX, numSectorsY, sectorCounts, rimCounts)) {
                     continue;
                 }
 
@@ -4368,9 +4408,17 @@ static void generateRandomLoop() {
                     if (oldVal == 0) {
                         insideCount++;
                         if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) sectorCounts[sy][sx]++;
+                        if (r == 0) rimCounts[0]++;
+                        if (r == rows - 1) rimCounts[1]++;
+                        if (c == 0) rimCounts[2]++;
+                        if (c == cols - 1) rimCounts[3]++;
                     } else {
                         insideCount--;
                         if (sy >= 0 && sy < numSectorsY && sx >= 0 && sx < numSectorsX) sectorCounts[sy][sx]--;
+                        if (r == 0) rimCounts[0]--;
+                        if (r == rows - 1) rimCounts[1]--;
+                        if (c == 0) rimCounts[2]--;
+                        if (c == cols - 1) rimCounts[3]--;
                     }
                 } else {
                     genCells[r][c] = oldVal;

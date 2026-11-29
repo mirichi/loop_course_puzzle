@@ -1163,7 +1163,7 @@ class LoopCourseGame {
     try {
       // Instantiate background Worker ONCE (Persistent Worker pattern)
       if (!this.generatorWorker) {
-        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261128_v2`);
+        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261129_v1`);
       }
 
       // Set safety timeout to fallback to main-thread if worker crashes/stalls
