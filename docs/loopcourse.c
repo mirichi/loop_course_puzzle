@@ -61,6 +61,8 @@ static int8_t genCells[MAX_ROWS][MAX_COLS];
 // Feature Toggles for Benchmarking
 bool restrictLogicToLocal = false;
 bool enableGF2 = true;
+bool enableSimLookahead = true;
+bool enforceTokiaji = true;
 
 // Performance Tracking
 double perf_static = 0;
@@ -127,24 +129,40 @@ void set_solver_difficulty(const char* difficulty) {
     if (strcmp(difficulty, "Easy") == 0 || strcmp(difficulty, "easy") == 0) {
         restrictLogicToLocal = true;
         enableGF2 = false;
+        enableSimLookahead = false;
+        enforceTokiaji = false;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_HARD; // Local deduction only (hop depths up to DIFF_HARD)
     } else if (strcmp(difficulty, "Medium") == 0 || strcmp(difficulty, "medium") == 0) {
         restrictLogicToLocal = false;
         enableGF2 = false;
+        enableSimLookahead = true;
+        enforceTokiaji = true;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_GLOBAL_3; // Cap at difficulty 7
+    } else if (strcmp(difficulty, "Pure") == 0 || strcmp(difficulty, "pure") == 0) {
+        restrictLogicToLocal = false;
+        enableGF2 = false;
+        enableSimLookahead = false;
+        enforceTokiaji = false;
+        lookaheadMaxLimit = 0;
+        simLookaheadMaxLimit = 0;
+        solver_max_difficulty = DIFF_GLOBAL_3; // Pure non-lookahead rules up to DIFF_GLOBAL_3 (Bridge/Corridor/VirtualPath/EarlyLoop)
     } else if (strcmp(difficulty, "Hard") == 0 || strcmp(difficulty, "hard") == 0) {
         restrictLogicToLocal = false;
-        enableGF2 = true;
+        enableGF2 = false;
+        enableSimLookahead = true;
+        enforceTokiaji = false;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_EXTREME; // Cap at difficulty 8
     } else if (strcmp(difficulty, "Master") == 0 || strcmp(difficulty, "master") == 0) {
         restrictLogicToLocal = false;
         enableGF2 = true;
+        enableSimLookahead = true;
+        enforceTokiaji = false;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_GLOBAL_4; // Cap at difficulty 9
@@ -491,6 +509,8 @@ static int get_min_required_difficulty(const char* difficulty) {
         return 1;
     } else if (strcmp(difficulty, "Medium") == 0 || strcmp(difficulty, "medium") == 0) {
         return DIFF_GLOBAL_2; // 6以上 (早期閉路禁止, Jordan Curve, 軽量Lookahead LoopOnly等)
+    } else if (strcmp(difficulty, "Pure") == 0 || strcmp(difficulty, "pure") == 0) {
+        return DIFF_GLOBAL_2; // 6以上 (早期閉路禁止・仮想パス・回廊・橋連結性まで、先読み/LUT/GF2なし)
     } else if (strcmp(difficulty, "Hard") == 0 || strcmp(difficulty, "hard") == 0) {
         return DIFF_GLOBAL_3; // 7以上 (または DIFF_EXTREME 8)
     } else if (strcmp(difficulty, "Master") == 0 || strcmp(difficulty, "master") == 0) {
@@ -2898,25 +2918,27 @@ static inline bool deductIncremental() {
         }
         
         // Lightweight simulative Look-ahead (3-tier)
-        if (!isDoingLookahead) {
-            int ret = 0;
-            if (ac3_current_difficulty_limit == DIFF_GLOBAL_4) {
-                // Tier 3: Full sim-lookahead on all edges (difficulty 9)
-                ret = applyLightweightLookahead_Full();
-            } else if (ac3_current_difficulty_limit == DIFF_EXTREME) {
-                // Tier 2: Contradiction detection from endpoints (difficulty 8)
-                ret = applyLightweightLookahead_Endpoint();
-            } else if (ac3_current_difficulty_limit == DIFF_GLOBAL_3) {
-                // Tier 1: Loop detection only from endpoints (difficulty 7)
-                ret = applyLightweightLookahead_LoopOnly();
-            }
-            if (ret == -1) {
-                perf_ac3 += emscripten_get_now() - t0;
-                return false; // Contradiction
-            }
-            if (ret == 1) {
-                // Progress made! Break out to return control to difficulty escalation (level 1)
-                break;
+        if (!isDoingLookahead && !ac3_progress_flag) {
+            if (enableSimLookahead) {
+                int ret = 0;
+                if (ac3_current_difficulty_limit == DIFF_GLOBAL_4) {
+                    // Tier 3: Full sim-lookahead on all edges (difficulty 9)
+                    ret = applyLightweightLookahead_Full();
+                } else if (ac3_current_difficulty_limit == DIFF_EXTREME) {
+                    // Tier 2: Contradiction detection from endpoints (difficulty 8)
+                    ret = applyLightweightLookahead_Endpoint();
+                } else if (ac3_current_difficulty_limit == DIFF_GLOBAL_3) {
+                    // Tier 1: Loop detection only from endpoints (difficulty 7)
+                    ret = applyLightweightLookahead_LoopOnly();
+                }
+                if (ret == -1) {
+                    perf_ac3 += emscripten_get_now() - t0;
+                    return false; // Contradiction
+                }
+                if (ret == 1) {
+                    // Progress made! Break out to return control to difficulty escalation (level 1)
+                    break;
+                }
             }
             
             // GF2 Parity Check as last resort (Difficulty 9)
@@ -3327,7 +3349,7 @@ int check_human_solvability() {
                     }
                     if (ac3_current_difficulty_limit >= hard_technique_threshold) {
                         // Hard technique was needed for this breakthrough
-                        if (solver_max_difficulty < DIFF_EXTREME && hard_breakthrough_count > 0 && easy_cascade_count > 0 && easy_cascade_count < MIN_EASY_CASCADE) {
+                        if (enforceTokiaji && solver_max_difficulty < DIFF_EXTREME && hard_breakthrough_count > 0 && easy_cascade_count > 0 && easy_cascade_count < MIN_EASY_CASCADE) {
                             return -3; // Solvable but poor tokiaji: insufficient easy cascade after hard step
                         }
                         if (hard_breakthrough_count == 0 || easy_cascade_count > 0) {
@@ -3581,6 +3603,8 @@ int solve_puzzle_wasm(bool findSingle, int maxSteps) {
     // Enable full heuristics (Lookahead, GF2, etc.) equivalent to analyze_puzzle
     restrictLogicToLocal = false;
     enableGF2 = true;
+    enableSimLookahead = true;
+    enforceTokiaji = false;
     lookaheadMaxLimit = 100;
     simLookaheadMaxLimit = 0; // Unlimited for puzzle loading / verification
     solver_max_difficulty = DIFF_LOOKAHEAD;
@@ -4753,7 +4777,7 @@ static void generate_puzzle_wasm_internal(const char* difficulty) {
         int valA = clues[i];
         int valB = clues[symIdx];
         
-        if (strcmp(difficulty, "Master") == 0 || strcmp(difficulty, "Hard") == 0) {
+        if (strcmp(difficulty, "Master") == 0 || strcmp(difficulty, "Hard") == 0 || strcmp(difficulty, "Pure") == 0 || strcmp(difficulty, "pure") == 0) {
             pairs[pairCount].priority = 0; // Pure random, no bias by default
         } else {
             if (valA == 3 || valB == 3) {
@@ -5059,10 +5083,19 @@ int analyze_puzzle(const char* difficulty) {
     deduction_log_count = 0;
     enable_deduction_logging = true;
     
-    ac3_current_difficulty_limit = DIFF_LOOKAHEAD;
-    solver_max_difficulty = DIFF_LOOKAHEAD;
-    lookaheadMaxLimit = 100;
-    simLookaheadMaxLimit = 0; // Unlimited for Analysis mode
+    if (difficulty && (strcmp(difficulty, "Pure") == 0 || strcmp(difficulty, "pure") == 0)) {
+        set_solver_difficulty("Pure");
+        ac3_current_difficulty_limit = 1;
+    } else {
+        restrictLogicToLocal = false;
+        enableGF2 = true;
+        enableSimLookahead = true;
+        enforceTokiaji = false;
+        ac3_current_difficulty_limit = DIFF_LOOKAHEAD;
+        solver_max_difficulty = DIFF_LOOKAHEAD;
+        lookaheadMaxLimit = 100;
+        simLookaheadMaxLimit = 0; // Unlimited for Analysis mode
+    }
     
     debug_compare_solved = false;
     dsuInitFromCurrent();

@@ -16,7 +16,7 @@ let wasmSetSolverDifficulty = null;
 
 // Asynchronously load the LoopCourse WebAssembly module with strict cache-busting
 if (typeof createLoopCourseModule === 'function') {
-  const wasmVersion = "20261129_v1";
+  const wasmVersion = "20261130_v1";
   createLoopCourseModule({
     locateFile: function(path, prefix) {
       if (path.endsWith('.wasm')) {
@@ -617,7 +617,7 @@ class LoopCourseGenerator {
       
       const totalCells = this.rows * this.cols;
       let maxSteps = 0; 
-      if (diff === 'Easy') {
+      if (diff === 'Easy' || diff === 'Pure' || diff === 'easy' || diff === 'pure') {
         maxSteps = 0;
       } else {
         if (totalCells > 150) {
@@ -713,7 +713,7 @@ class LoopCourseGenerator {
     // Adjust target parameters based on difficulty
     let keepRatio = 0.65; // Default for easy
     if (difficulty === 'Medium') keepRatio = 0.58;
-    if (difficulty === 'Hard' || difficulty === 'Master') keepRatio = 0.15; // JS generator isn't smart enough for 0.0
+    if (difficulty === 'Pure' || difficulty === 'Hard' || difficulty === 'Master') keepRatio = 0.15; // JS generator isn't smart enough for 0.0
     
     const targetKeepCount = Math.floor(this.rows * this.cols * keepRatio);
     let currentClueCount = 0;

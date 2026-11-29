@@ -12,7 +12,7 @@ const SAVE_LIMITS = {
   MAX_CHANGES_PER_GROUP: 5500,
   MAX_SECONDS: 86400 * 30
 };
-const ALLOWED_SAVED_DIFFICULTIES = new Set(['Easy', 'Medium', 'Hard', 'Master', 'Custom', 'easy', 'medium', 'hard', 'master']);
+const ALLOWED_SAVED_DIFFICULTIES = new Set(['Easy', 'Medium', 'Pure', 'Hard', 'Master', 'Custom', 'easy', 'medium', 'pure', 'hard', 'master']);
 
 class LoopCourseGame {
   constructor() {
@@ -1163,7 +1163,7 @@ class LoopCourseGame {
     try {
       // Instantiate background Worker ONCE (Persistent Worker pattern)
       if (!this.generatorWorker) {
-        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261129_v1`);
+        this.generatorWorker = new Worker(`js/generator.worker.js?v=20261130_v1`);
       }
 
       // Set safety timeout to fallback to main-thread if worker crashes/stalls
