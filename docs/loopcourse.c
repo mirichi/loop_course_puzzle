@@ -351,6 +351,26 @@ static uint8_t cpCornerMasks[MAX_DOTS * 4];
 static uint8_t cpCornerHops[MAX_DOTS * 4];
 static bool cpTablesReady = false;
 
+// --- EDGE PARITY (XOR UNION-FIND) FOR 6-PAIR (CORNER + OPPOSITE/STRAIGHT) DEDUCTION ---
+static int16_t eqParent[MAX_EDGES];
+static uint8_t eqDiff[MAX_EDGES]; // 0: same as parent, 1: opposite of parent
+static int16_t eqNext[MAX_EDGES]; // circular linked list of edges in the same component
+static int16_t eqSize[MAX_EDGES];
+static bool eqPropagating = false;
+
+static const int CP_PAIR_A[6] = { 0, 0, 0, 1, 1, 2 };
+static const int CP_PAIR_B[6] = { 1, 2, 3, 2, 3, 3 };
+static uint16_t CP_PAIR_EQ_MASK[6][2]; // [pairIdx][0=same, 1=diff] -> 16-state mask
+
+typedef struct {
+    uint8_t cornerMasks[MAX_DOTS * 4];
+    uint8_t cornerHops[MAX_DOTS * 4];
+    int16_t eqParent[MAX_EDGES];
+    uint8_t eqDiff[MAX_EDGES];
+    int16_t eqNext[MAX_EDGES];
+    int16_t eqSize[MAX_EDGES];
+} CpEqBackup;
+
 // Cell bit layout: p in 0..15 -> bit0=T, bit1=R, bit2=B, bit3=L
 // Corner state2 = bitV | (bitH << 1): 0:TL=(L,T), 1:TR=(R,T), 2:BL=(L,B), 3:BR=(R,B)
 static uint16_t CP_CELL_CLUE_MASK[4];
@@ -372,6 +392,10 @@ static void cpInitTables() {
 
     for (int k = 0; k < 4; k++) CP_CELL_CLUE_MASK[k] = 0;
     CP_VERT_VALID_MASK = 0;
+    for (int k = 0; k < 6; k++) {
+        CP_PAIR_EQ_MASK[k][0] = 0;
+        CP_PAIR_EQ_MASK[k][1] = 0;
+    }
     for (int e = 0; e < 4; e++) {
         for (int s = 0; s < 3; s++) CP_EDGE_MASK[e][s] = 0;
         for (int m = 0; m < 16; m++) {
@@ -394,6 +418,10 @@ static void cpInitTables() {
         if (sum == 0 || sum == 2) CP_VERT_VALID_MASK |= (1u << p);
 
         int bits[4] = { b0, b1, b2, b3 };
+        for (int k = 0; k < 6; k++) {
+            int rel = bits[CP_PAIR_A[k]] ^ bits[CP_PAIR_B[k]];
+            CP_PAIR_EQ_MASK[k][rel] |= (1u << p);
+        }
         for (int e = 0; e < 4; e++) {
             CP_EDGE_MASK[e][1] |= (1u << p);
             if (bits[e] == 0) CP_EDGE_MASK[e][0] |= (1u << p);
@@ -450,9 +478,60 @@ static void cpInitTables() {
     }
 }
 
+static inline void eqReset() {
+    for (int i = 0; i < numEdges; i++) {
+        eqParent[i] = (int16_t)i;
+        eqDiff[i] = 0;
+        eqNext[i] = (int16_t)i;
+        eqSize[i] = 1;
+    }
+    eqPropagating = false;
+}
+
 static inline void cpReset() {
     memset(cpCornerMasks, 0xF, numDots * 4);
     memset(cpCornerHops, 0, numDots * 4);
+    eqReset();
+}
+
+static inline void cpSaveState(CpEqBackup* b) {
+    memcpy(b->cornerMasks, cpCornerMasks, numDots * 4);
+    memcpy(b->cornerHops, cpCornerHops, numDots * 4);
+    memcpy(b->eqParent, eqParent, numEdges * sizeof(int16_t));
+    memcpy(b->eqDiff, eqDiff, numEdges);
+    memcpy(b->eqNext, eqNext, numEdges * sizeof(int16_t));
+    memcpy(b->eqSize, eqSize, numEdges * sizeof(int16_t));
+}
+
+static inline void cpRestoreState(const CpEqBackup* b) {
+    memcpy(cpCornerMasks, b->cornerMasks, numDots * 4);
+    memcpy(cpCornerHops, b->cornerHops, numDots * 4);
+    memcpy(eqParent, b->eqParent, numEdges * sizeof(int16_t));
+    memcpy(eqDiff, b->eqDiff, numEdges);
+    memcpy(eqNext, b->eqNext, numEdges * sizeof(int16_t));
+    memcpy(eqSize, b->eqSize, numEdges * sizeof(int16_t));
+    eqPropagating = false;
+}
+
+static inline int eqFind(int x, uint8_t* outDiff) {
+    uint8_t d = 0;
+    int r = x;
+    while (eqParent[r] != r) {
+        d ^= eqDiff[r];
+        r = eqParent[r];
+    }
+    int cur = x;
+    uint8_t curD = d;
+    while (eqParent[cur] != r) {
+        int nxt = eqParent[cur];
+        uint8_t edgeD = eqDiff[cur];
+        eqParent[cur] = (int16_t)r;
+        eqDiff[cur] = curD;
+        curD ^= edgeD;
+        cur = nxt;
+    }
+    *outDiff = d;
+    return r;
 }
 
 // Precompute LUTs automatically when the WASM module is loaded
@@ -535,6 +614,7 @@ EMSCRIPTEN_KEEPALIVE const char* get_ac3_rule_name(int idx) {
         case 124: return "Medium (Universal SLE)";
         case 125: return "Medium (General 2 XOR)";
         case 126: return "Medium (Corner Dot Heuristic)";
+        case 130: return "Local (Edge Parity Pair)";
         case 131: return "Local (Corner-Pair Deep Chain)";
         case 132: return "Hard (Corner 2 Pair)";
         case 133: return "Hard (Advanced 2)";
@@ -703,6 +783,8 @@ static inline int8_t getEdgeState(int edgeIdx) {
 
 bool ac3_progress_flag = false;
 
+static inline bool eqPropagateEdge(int edgeIdx, int8_t state);
+
 static inline bool setEdgeState_real(int edgeIdx, int8_t state, int line_no) {
 #ifdef DEBUG_MODE
     if (debug_compare_solved && edgeIdx >= 0 && edgeIdx < numEdges) {
@@ -822,11 +904,120 @@ static inline bool setEdgeState_real(int edgeIdx, int8_t state, int line_no) {
     if (gf2_initialized && gf2_queue_tail < MAX_EDGES) {
         gf2_update_queue[gf2_queue_tail++] = edgeIdx;
     }
+
+    if (!eqPropagateEdge(edgeIdx, state)) return false;
     
     return true;
 }
 
 #define setEdgeState(idx, st) setEdgeState_real(idx, st, __LINE__)
+
+static inline void eqPushEdgeNeighbors(int edgeIdx) {
+    if (edgeIdx < numH) {
+        int r = edgeIdx / cols;
+        int c = edgeIdx % cols;
+        pushCell(r - 1, c);
+        pushCell(r, c);
+        pushDot(r, c);
+        pushDot(r, c + 1);
+    } else {
+        int vIdx = edgeIdx - numH;
+        int r = vIdx / (cols + 1);
+        int c = vIdx % (cols + 1);
+        pushCell(r, c - 1);
+        pushCell(r, c);
+        pushDot(r, c);
+        pushDot(r + 1, c);
+    }
+}
+
+static inline bool eqPropagateEdge(int edgeIdx, int8_t state) {
+    if (eqPropagating || !IS_RULE_ENABLED(130)) return true;
+    if (!isDoingLookahead && ac3_current_difficulty_limit < DIFF_HARD) return true;
+    if (edgeIdx < 0 || edgeIdx >= numEdges) return true;
+    uint8_t de = 0;
+    int r = eqFind(edgeIdx, &de);
+    if (eqSize[r] <= 1) return true;
+    if (isDoingLookahead && lookaheadMaxLimit > 0 && lookaheadConfirmedCount >= lookaheadMaxLimit) return true;
+
+    eqPropagating = true;
+    int prevRule = ac3_current_rule_id;
+    bool limitReached = false;
+    int cur = eqNext[edgeIdx];
+    while (cur != edgeIdx) {
+        uint8_t du = 0;
+        eqFind(cur, &du);
+        int8_t expected = (du ^ de) ? -state : state;
+        if (edgeStates[cur] == 0) {
+            if (ac3_current_rule_id != 130) RECORD_AC3_TIME(130);
+            if (!setEdgeState(cur, expected)) {
+                if (prevRule != ac3_current_rule_id && prevRule >= 0) RECORD_AC3_TIME(prevRule);
+                eqPropagating = false;
+                return false;
+            }
+            if (isDoingLookahead && lookaheadMaxLimit > 0 && lookaheadConfirmedCount >= lookaheadMaxLimit) {
+                limitReached = true;
+                break;
+            }
+        } else if (edgeStates[cur] != expected) {
+            if (prevRule != ac3_current_rule_id && prevRule >= 0) RECORD_AC3_TIME(prevRule);
+            eqPropagating = false;
+            return false;
+        }
+        cur = eqNext[cur];
+    }
+    if (!limitReached) {
+        // All edges in this component are now decided and consistent; dissolve component to O(1)
+        int u = edgeIdx;
+        while (true) {
+            int nxt = eqNext[u];
+            eqParent[u] = (int16_t)u;
+            eqDiff[u] = 0;
+            eqNext[u] = (int16_t)u;
+            eqSize[u] = 1;
+            if (nxt == edgeIdx) break;
+            u = nxt;
+        }
+    }
+    if (prevRule != ac3_current_rule_id && prevRule >= 0) RECORD_AC3_TIME(prevRule);
+    eqPropagating = false;
+    return true;
+}
+
+static inline bool eqUnite(int e1, int e2, uint8_t rel) {
+    if (e1 < 0 || e1 >= numEdges || e2 < 0 || e2 >= numEdges || e1 == e2) return true;
+    uint8_t d1 = 0, d2 = 0;
+    int r1 = eqFind(e1, &d1);
+    int r2 = eqFind(e2, &d2);
+    if (r1 == r2) {
+        return ((d1 ^ d2) == rel);
+    }
+    if (eqSize[r1] < eqSize[r2]) {
+        int tmpR = r1; r1 = r2; r2 = tmpR;
+        uint8_t tmpD = d1; d1 = d2; d2 = tmpD;
+        int tmpE = e1; e1 = e2; e2 = tmpE;
+    }
+    eqParent[r2] = (int16_t)r1;
+    eqDiff[r2] = d1 ^ d2 ^ rel;
+    eqSize[r1] += eqSize[r2];
+
+    int cur = r2;
+    do {
+        eqPushEdgeNeighbors(cur);
+        cur = eqNext[cur];
+    } while (cur != r2);
+
+    int16_t tmpNext = eqNext[r1];
+    eqNext[r1] = eqNext[r2];
+    eqNext[r2] = tmpNext;
+
+    if (edgeStates[e1] != 0) {
+        if (!eqPropagateEdge(e1, edgeStates[e1])) return false;
+    } else if (edgeStates[e2] != 0) {
+        if (!eqPropagateEdge(e2, edgeStates[e2])) return false;
+    }
+    return true;
+}
 
 // --- LIGHTWEIGHT SIMULATIVE LOOKAHEAD (PREMATURE LOOP & BASIC RULE FORCING) ---
 #define MAX_SIM_EDGES MAX_EDGES
@@ -1359,6 +1550,13 @@ static inline bool cpProcessCell(int r, int c, int clue, int maxHop, int baseRul
     int eB = (r + 1) * cols + c;
     int eL = numH + r * (cols + 1) + c;
 
+    if (ac3_current_difficulty_limit >= DIFF_HARD && IS_RULE_ENABLED(130)) {
+        if (edgeStates[eT] != 0 && !eqPropagateEdge(eT, edgeStates[eT])) return false;
+        if (edgeStates[eR] != 0 && !eqPropagateEdge(eR, edgeStates[eR])) return false;
+        if (edgeStates[eB] != 0 && !eqPropagateEdge(eB, edgeStates[eB])) return false;
+        if (edgeStates[eL] != 0 && !eqPropagateEdge(eL, edgeStates[eL])) return false;
+    }
+
     int8_t sT = edgeStates[eT];
     int8_t sR = edgeStates[eR];
     int8_t sB = edgeStates[eB];
@@ -1396,11 +1594,30 @@ static inline bool cpProcessCell(int r, int c, int clue, int maxHop, int baseRul
     }
     if (valid == 0) return false;
 
-    uint32_t out = CP_CELL_OUT_LO[valid & 0xFF] | CP_CELL_OUT_HI[valid >> 8];
-
     int edges[4] = { eT, eR, eB, eL };
     int8_t est[4] = { sT, sR, sB, sL };
-    int edgeRule = cpRuleIdForHop(srcHop);
+    bool usedEq = false;
+    if (ac3_current_difficulty_limit >= DIFF_HARD && IS_RULE_ENABLED(130)) {
+        int eqR[4];
+        uint8_t eqD[4];
+        for (int i = 0; i < 4; i++) {
+            if (est[i] == 0) eqR[i] = eqFind(edges[i], &eqD[i]);
+            else eqR[i] = -1;
+        }
+        for (int k = 0; k < 6; k++) {
+            int a = CP_PAIR_A[k], b = CP_PAIR_B[k];
+            if (eqR[a] != -1 && eqR[a] == eqR[b]) {
+                uint16_t prevValid = valid;
+                valid &= CP_PAIR_EQ_MASK[k][eqD[a] ^ eqD[b]];
+                if (valid != prevValid) usedEq = true;
+            }
+        }
+        if (valid == 0) return false;
+    }
+
+    uint32_t out = CP_CELL_OUT_LO[valid & 0xFF] | CP_CELL_OUT_HI[valid >> 8];
+
+    int edgeRule = usedEq ? 130 : cpRuleIdForHop(srcHop);
     for (int i = 0; i < 4; i++) {
         if (est[i] == 0) {
             uint32_t u = (out >> (i * 2)) & 0x3u;
@@ -1429,6 +1646,19 @@ static inline bool cpProcessCell(int r, int c, int clue, int maxHop, int baseRul
             cpPushCornerNeighbors(cVr[i], cVc[i], cQ[i]);
         }
     }
+
+    if (ac3_current_difficulty_limit >= DIFF_HARD && IS_RULE_ENABLED(130)) {
+        for (int k = 0; k < 6; k++) {
+            int a = CP_PAIR_A[k], b = CP_PAIR_B[k];
+            if (edgeStates[edges[a]] == 0 && edgeStates[edges[b]] == 0) {
+                if ((valid & ~CP_PAIR_EQ_MASK[k][0]) == 0) {
+                    if (!eqUnite(edges[a], edges[b], 0)) return false;
+                } else if ((valid & ~CP_PAIR_EQ_MASK[k][1]) == 0) {
+                    if (!eqUnite(edges[a], edges[b], 1)) return false;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -1437,6 +1667,13 @@ static inline bool cpProcessDot(int vr, int vc, int maxHop, int baseRuleId) {
     int eD = (vr < rows) ? (numH + vr * (cols + 1) + vc)       : numEdges;
     int eL = (vc > 0)    ? (vr * cols + (vc - 1))              : numEdges;
     int eR = (vc < cols) ? (vr * cols + vc)                    : numEdges;
+
+    if (ac3_current_difficulty_limit >= DIFF_HARD && IS_RULE_ENABLED(130)) {
+        if (eU != numEdges && edgeStates[eU] != 0 && !eqPropagateEdge(eU, edgeStates[eU])) return false;
+        if (eD != numEdges && edgeStates[eD] != 0 && !eqPropagateEdge(eD, edgeStates[eD])) return false;
+        if (eL != numEdges && edgeStates[eL] != 0 && !eqPropagateEdge(eL, edgeStates[eL])) return false;
+        if (eR != numEdges && edgeStates[eR] != 0 && !eqPropagateEdge(eR, edgeStates[eR])) return false;
+    }
 
     int8_t sU = edgeStates[eU];
     int8_t sD = edgeStates[eD];
@@ -1467,10 +1704,30 @@ static inline bool cpProcessDot(int vr, int vc, int maxHop, int baseRuleId) {
     }
     if (valid == 0) return false;
 
+    int edges[4] = { eU, eD, eL, eR };
+    bool usedEq = false;
+    if (ac3_current_difficulty_limit >= DIFF_HARD && IS_RULE_ENABLED(130)) {
+        int eqR[4];
+        uint8_t eqD[4];
+        for (int i = 0; i < 4; i++) {
+            int e = edges[i];
+            if (e != numEdges && edgeStates[e] == 0) eqR[i] = eqFind(e, &eqD[i]);
+            else eqR[i] = -1;
+        }
+        for (int k = 0; k < 6; k++) {
+            int a = CP_PAIR_A[k], b = CP_PAIR_B[k];
+            if (eqR[a] != -1 && eqR[a] == eqR[b]) {
+                uint16_t prevValid = valid;
+                valid &= CP_PAIR_EQ_MASK[k][eqD[a] ^ eqD[b]];
+                if (valid != prevValid) usedEq = true;
+            }
+        }
+        if (valid == 0) return false;
+    }
+
     uint32_t out = CP_VERT_OUT_LO[valid & 0xFF] | CP_VERT_OUT_HI[valid >> 8];
 
-    int edges[4] = { eU, eD, eL, eR };
-    int edgeRule = cpRuleIdForHop(srcHop);
+    int edgeRule = usedEq ? 130 : cpRuleIdForHop(srcHop);
     for (int i = 0; i < 4; i++) {
         int e = edges[i];
         if (e != numEdges && edgeStates[e] == 0) {
@@ -1498,6 +1755,20 @@ static inline bool cpProcessDot(int vr, int vc, int maxHop, int baseRuleId) {
             cpCornerMasks[baseIdx + q] = newM;
             cpCornerHops[baseIdx + q] = newHop;
             cpPushCornerNeighbors(vr, vc, q);
+        }
+    }
+
+    if (ac3_current_difficulty_limit >= DIFF_HARD && IS_RULE_ENABLED(130)) {
+        for (int k = 0; k < 6; k++) {
+            int a = CP_PAIR_A[k], b = CP_PAIR_B[k];
+            if (edges[a] != numEdges && edges[b] != numEdges &&
+                edgeStates[edges[a]] == 0 && edgeStates[edges[b]] == 0) {
+                if ((valid & ~CP_PAIR_EQ_MASK[k][0]) == 0) {
+                    if (!eqUnite(edges[a], edges[b], 0)) return false;
+                } else if ((valid & ~CP_PAIR_EQ_MASK[k][1]) == 0) {
+                    if (!eqUnite(edges[a], edges[b], 1)) return false;
+                }
+            }
         }
     }
     return true;
@@ -3386,8 +3657,7 @@ int check_human_solvability() {
         double t_lookahead_start = emscripten_get_now();
         
         if (lookaheadMaxLimit > 0 && IS_RULE_ENABLED(200)) {        
-            static uint8_t backupCornerMasks[MAX_DOTS * 4];
-            static uint8_t backupCornerHops[MAX_DOTS * 4];
+            static CpEqBackup backupCpEq;
             for (int i = 0; i < numEdges; i++) {
             if (edgeStates[i] == 0) {
                 if (!isEdgeConstrained(i)) continue; // Prune unconstrained edges
@@ -3396,8 +3666,7 @@ int check_human_solvability() {
                 int checkpoint = dsuHistoryCount;
                 int8_t backupEdges[MAX_EDGES];
                 memcpy(backupEdges, edgeStates, numEdges);
-                memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
-                memcpy(backupCornerHops, cpCornerHops, numDots * 4);
+                cpSaveState(&backupCpEq);
                 
                 lookaheadConfirmedCount = 0;
                 isDoingLookahead = true;
@@ -3415,8 +3684,7 @@ int check_human_solvability() {
                 
                 dsuRollback(checkpoint);
                 memcpy(edgeStates, backupEdges, numEdges);
-                memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
-                memcpy(cpCornerHops, backupCornerHops, numDots * 4);
+                cpRestoreState(&backupCpEq);
                 gf2_initialized = false;
                 gf2_queue_head = 0; gf2_queue_tail = 0;
                 clearStacks();
@@ -3437,8 +3705,7 @@ int check_human_solvability() {
                 // Scenario B: Assume Cross (-1)
                 checkpoint = dsuHistoryCount;
                 memcpy(backupEdges, edgeStates, numEdges);
-                memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
-                memcpy(backupCornerHops, cpCornerHops, numDots * 4);
+                cpSaveState(&backupCpEq);
                 
                 lookaheadConfirmedCount = 0;
                 isDoingLookahead = true;
@@ -3468,8 +3735,7 @@ int check_human_solvability() {
                 
                 dsuRollback(checkpoint);
                 memcpy(edgeStates, backupEdges, numEdges);
-                memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
-                memcpy(cpCornerHops, backupCornerHops, numDots * 4);
+                cpRestoreState(&backupCpEq);
                 gf2_initialized = false;
                 gf2_queue_head = 0; gf2_queue_tail = 0;
                 clearStacks();
@@ -3522,8 +3788,7 @@ int apply_lookahead_once() {
 
     int found = 0;
     int constrained_count = 0;
-    static uint8_t backupCornerMasks[MAX_DOTS * 4];
-    static uint8_t backupCornerHops[MAX_DOTS * 4];
+    static CpEqBackup backupCpEq;
     for (int i = 0; i < numEdges; i++) {
         if (edgeStates[i] == 0) {
             if (!isEdgeConstrained(i)) continue;
@@ -3533,8 +3798,7 @@ int apply_lookahead_once() {
             int checkpoint = dsuHistoryCount;
             int8_t backupEdges[MAX_EDGES];
             memcpy(backupEdges, edgeStates, numEdges);
-            memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
-            memcpy(backupCornerHops, cpCornerHops, numDots * 4);
+            cpSaveState(&backupCpEq);
             
             isDoingLookahead = true;
             int oldLimit = lookaheadMaxLimit;
@@ -3545,8 +3809,7 @@ int apply_lookahead_once() {
             
             dsuRollback(checkpoint);
             memcpy(edgeStates, backupEdges, numEdges);
-            memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
-            memcpy(cpCornerHops, backupCornerHops, numDots * 4);
+            cpRestoreState(&backupCpEq);
             gf2_initialized = false;
             gf2_queue_head = 0; gf2_queue_tail = 0;
             clearStacks();
@@ -3563,8 +3826,7 @@ int apply_lookahead_once() {
             // Assume Cross (-1)
             checkpoint = dsuHistoryCount;
             memcpy(backupEdges, edgeStates, numEdges);
-            memcpy(backupCornerMasks, cpCornerMasks, numDots * 4);
-            memcpy(backupCornerHops, cpCornerHops, numDots * 4);
+            cpSaveState(&backupCpEq);
             
             isDoingLookahead = true;
             oldLimit = lookaheadMaxLimit;
@@ -3575,8 +3837,7 @@ int apply_lookahead_once() {
             
             dsuRollback(checkpoint);
             memcpy(edgeStates, backupEdges, numEdges);
-            memcpy(cpCornerMasks, backupCornerMasks, numDots * 4);
-            memcpy(cpCornerHops, backupCornerHops, numDots * 4);
+            cpRestoreState(&backupCpEq);
             gf2_initialized = false;
             gf2_queue_head = 0; gf2_queue_tail = 0;
             clearStacks();
