@@ -63,6 +63,8 @@ bool restrictLogicToLocal = false;
 bool enableGF2 = true;
 bool enableSimLookahead = true;
 bool enforceTokiaji = true;
+int solver_cp_max_hop_cap = 255;       // Easy/Medium/Pure: 2 (Hop 1-2 only), Hard/Master: 255
+bool solver_eq_adjacent_only = false;  // Easy/Medium/Pure: true (adjacent 2 cells only), Hard/Master: false
 
 // Performance Tracking
 double perf_static = 0;
@@ -131,6 +133,8 @@ void set_solver_difficulty(const char* difficulty) {
         enableGF2 = false;
         enableSimLookahead = false;
         enforceTokiaji = false;
+        solver_cp_max_hop_cap = 2;
+        solver_eq_adjacent_only = true;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_HARD; // Local deduction only (hop depths up to DIFF_HARD)
@@ -139,6 +143,8 @@ void set_solver_difficulty(const char* difficulty) {
         enableGF2 = false;
         enableSimLookahead = true;
         enforceTokiaji = true;
+        solver_cp_max_hop_cap = 2;
+        solver_eq_adjacent_only = true;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_GLOBAL_3; // Cap at difficulty 7
@@ -147,6 +153,8 @@ void set_solver_difficulty(const char* difficulty) {
         enableGF2 = false;
         enableSimLookahead = false;
         enforceTokiaji = false;
+        solver_cp_max_hop_cap = 2;
+        solver_eq_adjacent_only = true;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 0;
         solver_max_difficulty = DIFF_GLOBAL_3; // Pure non-lookahead rules up to DIFF_GLOBAL_3 (Bridge/Corridor/VirtualPath/EarlyLoop)
@@ -155,6 +163,8 @@ void set_solver_difficulty(const char* difficulty) {
         enableGF2 = false;
         enableSimLookahead = true;
         enforceTokiaji = false;
+        solver_cp_max_hop_cap = 255;
+        solver_eq_adjacent_only = false;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_EXTREME; // Cap at difficulty 8
@@ -163,6 +173,8 @@ void set_solver_difficulty(const char* difficulty) {
         enableGF2 = true;
         enableSimLookahead = true;
         enforceTokiaji = false;
+        solver_cp_max_hop_cap = 255;
+        solver_eq_adjacent_only = false;
         lookaheadMaxLimit = 0;
         simLookaheadMaxLimit = 5;
         solver_max_difficulty = DIFF_GLOBAL_4; // Cap at difficulty 9
@@ -356,6 +368,10 @@ static int16_t eqParent[MAX_EDGES];
 static uint8_t eqDiff[MAX_EDGES]; // 0: same as parent, 1: opposite of parent
 static int16_t eqNext[MAX_EDGES]; // circular linked list of edges in the same component
 static int16_t eqSize[MAX_EDGES];
+static uint8_t eqMinR[MAX_EDGES];
+static uint8_t eqMaxR[MAX_EDGES];
+static uint8_t eqMinC[MAX_EDGES];
+static uint8_t eqMaxC[MAX_EDGES];
 static bool eqPropagating = false;
 
 static const int CP_PAIR_A[6] = { 0, 0, 0, 1, 1, 2 };
@@ -369,6 +385,10 @@ typedef struct {
     uint8_t eqDiff[MAX_EDGES];
     int16_t eqNext[MAX_EDGES];
     int16_t eqSize[MAX_EDGES];
+    uint8_t eqMinR[MAX_EDGES];
+    uint8_t eqMaxR[MAX_EDGES];
+    uint8_t eqMinC[MAX_EDGES];
+    uint8_t eqMaxC[MAX_EDGES];
 } CpEqBackup;
 
 // Cell bit layout: p in 0..15 -> bit0=T, bit1=R, bit2=B, bit3=L
@@ -478,12 +498,29 @@ static void cpInitTables() {
     }
 }
 
+static inline void eqInitEdgeBox(int e) {
+    if (cols <= 0) return;
+    if (e < numH) {
+        uint8_t r = (uint8_t)(e / cols);
+        uint8_t c = (uint8_t)(e % cols);
+        eqMinR[e] = r; eqMaxR[e] = r;
+        eqMinC[e] = c; eqMaxC[e] = (uint8_t)(c + 1);
+    } else {
+        int v = e - numH;
+        uint8_t r = (uint8_t)(v / (cols + 1));
+        uint8_t c = (uint8_t)(v % (cols + 1));
+        eqMinR[e] = r; eqMaxR[e] = (uint8_t)(r + 1);
+        eqMinC[e] = c; eqMaxC[e] = c;
+    }
+}
+
 static inline void eqReset() {
     for (int i = 0; i < numEdges; i++) {
         eqParent[i] = (int16_t)i;
         eqDiff[i] = 0;
         eqNext[i] = (int16_t)i;
         eqSize[i] = 1;
+        eqInitEdgeBox(i);
     }
     eqPropagating = false;
 }
@@ -501,6 +538,10 @@ static inline void cpSaveState(CpEqBackup* b) {
     memcpy(b->eqDiff, eqDiff, numEdges);
     memcpy(b->eqNext, eqNext, numEdges * sizeof(int16_t));
     memcpy(b->eqSize, eqSize, numEdges * sizeof(int16_t));
+    memcpy(b->eqMinR, eqMinR, numEdges);
+    memcpy(b->eqMaxR, eqMaxR, numEdges);
+    memcpy(b->eqMinC, eqMinC, numEdges);
+    memcpy(b->eqMaxC, eqMaxC, numEdges);
 }
 
 static inline void cpRestoreState(const CpEqBackup* b) {
@@ -510,6 +551,10 @@ static inline void cpRestoreState(const CpEqBackup* b) {
     memcpy(eqDiff, b->eqDiff, numEdges);
     memcpy(eqNext, b->eqNext, numEdges * sizeof(int16_t));
     memcpy(eqSize, b->eqSize, numEdges * sizeof(int16_t));
+    memcpy(eqMinR, b->eqMinR, numEdges);
+    memcpy(eqMaxR, b->eqMaxR, numEdges);
+    memcpy(eqMinC, b->eqMinC, numEdges);
+    memcpy(eqMaxC, b->eqMaxC, numEdges);
     eqPropagating = false;
 }
 
@@ -975,6 +1020,7 @@ static inline bool eqPropagateEdge(int edgeIdx, int8_t state) {
             eqDiff[u] = 0;
             eqNext[u] = (int16_t)u;
             eqSize[u] = 1;
+            eqInitEdgeBox(u);
             if (nxt == edgeIdx) break;
             u = nxt;
         }
@@ -992,6 +1038,17 @@ static inline bool eqUnite(int e1, int e2, uint8_t rel) {
     if (r1 == r2) {
         return ((d1 ^ d2) == rel);
     }
+    uint8_t newMinR = (eqMinR[r1] < eqMinR[r2]) ? eqMinR[r1] : eqMinR[r2];
+    uint8_t newMaxR = (eqMaxR[r1] > eqMaxR[r2]) ? eqMaxR[r1] : eqMaxR[r2];
+    uint8_t newMinC = (eqMinC[r1] < eqMinC[r2]) ? eqMinC[r1] : eqMinC[r2];
+    uint8_t newMaxC = (eqMaxC[r1] > eqMaxC[r2]) ? eqMaxC[r1] : eqMaxC[r2];
+    if (solver_eq_adjacent_only) {
+        uint8_t rSpan = (uint8_t)(newMaxR - newMinR);
+        uint8_t cSpan = (uint8_t)(newMaxC - newMinC);
+        if (!((rSpan <= 1 && cSpan <= 2) || (rSpan <= 2 && cSpan <= 1))) {
+            return true; // Easy/Medium/Pure: 隣り合う2マス以内（1x2 または 2x1）に限定
+        }
+    }
     if (eqSize[r1] < eqSize[r2]) {
         int tmpR = r1; r1 = r2; r2 = tmpR;
         uint8_t tmpD = d1; d1 = d2; d2 = tmpD;
@@ -1000,6 +1057,10 @@ static inline bool eqUnite(int e1, int e2, uint8_t rel) {
     eqParent[r2] = (int16_t)r1;
     eqDiff[r2] = d1 ^ d2 ^ rel;
     eqSize[r1] += eqSize[r2];
+    eqMinR[r1] = newMinR;
+    eqMaxR[r1] = newMaxR;
+    eqMinC[r1] = newMinC;
+    eqMaxC[r1] = newMaxC;
 
     int cur = r2;
     do {
@@ -2894,6 +2955,7 @@ static inline bool deductIncremental_internal() {
                     if (ac3_current_difficulty_limit >= DIFF_EASY) {
                         int maxHop = (ac3_current_difficulty_limit == DIFF_EASY) ? 2 :
                                      (ac3_current_difficulty_limit == DIFF_MEDIUM ? 4 : 255);
+                        if (maxHop > solver_cp_max_hop_cap) maxHop = solver_cp_max_hop_cap;
                         int cpRule = (maxHop == 2) ? 111 : (maxHop == 4 ? 121 : 131);
                         if (IS_RULE_ENABLED(cpRule)) {
                             RECORD_AC3_TIME(cpRule);
@@ -3076,6 +3138,7 @@ static inline bool deductIncremental_internal() {
                 if (ac3_current_difficulty_limit >= DIFF_EASY) {
                     int maxHop = (ac3_current_difficulty_limit == DIFF_EASY) ? 2 :
                                  (ac3_current_difficulty_limit == DIFF_MEDIUM ? 4 : 255);
+                    if (maxHop > solver_cp_max_hop_cap) maxHop = solver_cp_max_hop_cap;
                     int cpRule = (maxHop == 2) ? 111 : (maxHop == 4 ? 121 : 131);
                     if (IS_RULE_ENABLED(cpRule)) {
                         RECORD_AC3_TIME(cpRule);
@@ -3866,6 +3929,8 @@ int solve_puzzle_wasm(bool findSingle, int maxSteps) {
     enableGF2 = true;
     enableSimLookahead = true;
     enforceTokiaji = false;
+    solver_cp_max_hop_cap = 255;
+    solver_eq_adjacent_only = false;
     lookaheadMaxLimit = 100;
     simLookaheadMaxLimit = 0; // Unlimited for puzzle loading / verification
     solver_max_difficulty = DIFF_LOOKAHEAD;
@@ -5352,6 +5417,8 @@ int analyze_puzzle(const char* difficulty) {
         enableGF2 = true;
         enableSimLookahead = true;
         enforceTokiaji = false;
+        solver_cp_max_hop_cap = 255;
+        solver_eq_adjacent_only = false;
         ac3_current_difficulty_limit = DIFF_LOOKAHEAD;
         solver_max_difficulty = DIFF_LOOKAHEAD;
         lookaheadMaxLimit = 100;
